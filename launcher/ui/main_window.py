@@ -13,7 +13,9 @@ Tab layout:
 
 import asyncio
 import logging
+import subprocess
 import sys
+from pathlib import Path
 
 try:
     from PyQt6.QtCore import Qt, QTimer
@@ -129,6 +131,9 @@ if PYQT6_AVAILABLE:
             # Wire collusion coordinator into bot manager for HIVE card sharing
             if self.collusion_coordinator is not None:
                 self.bot_manager.set_collusion_coordinator(self.collusion_coordinator)
+            # Auto-launch CentralHub in background thread
+            self._hub_process = None
+            self._start_central_hub()
 
             # Data
             self.accounts        = self.config_manager.load_accounts()
@@ -656,7 +661,33 @@ if PYQT6_AVAILABLE:
 
         # ── Close ─────────────────────────────────────────────────────────────
 
+        def _start_central_hub(self) -> None:
+            """Spawn CentralHub as a subprocess so bots can connect via WebSocket."""
+            import subprocess, sys, os
+            try:
+                hub_script = Path(__file__).resolve().parents[2] / "tools" / "start_hub.py"
+                if not hub_script.exists():
+                    logger.warning("start_hub.py not found at %s", hub_script)
+                    return
+                self._hub_process = subprocess.Popen(
+                    [sys.executable, str(hub_script)],
+                    cwd=str(hub_script.parent.parent),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+                logger.info("CentralHub subprocess started (pid=%d)", self._hub_process.pid)
+            except Exception as exc:
+                logger.warning("Failed to start CentralHub: %s", exc)
+                self._hub_process = None
+
+        def _stop_central_hub(self) -> None:
+            if self._hub_process and self._hub_process.poll() is None:
+                self._hub_process.terminate()
+                logger.info("CentralHub stopped")
+
         def closeEvent(self, event) -> None:
+            self._stop_central_hub()
             self.config_manager.save_accounts(self.accounts)
             logger.info("Launcher closed — configuration saved")
             event.accept()

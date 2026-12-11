@@ -22,6 +22,7 @@ import webview
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.bot_runner import NO_WINDOW, BotRunner  # noqa: E402
+from app.hive_hub import HiveHub  # noqa: E402
 
 UI = Path(__file__).resolve().parent / "ui" / "index.html"
 PREVIEW_EVERY = 2.0  # seconds between screenshots of phones whose bot is not running
@@ -94,6 +95,9 @@ class Api:
         self.local_only = local_only
         self.runner = BotRunner(local_only=local_only)
         self.phones = None if local_only else Phones(self.runner)
+        self.hub = HiveHub()
+        if not local_only:
+            self.hub.start()
 
     def simulation_status(self) -> dict:
         return {"local_only": self.local_only, **self.runner.simulation.status()}
@@ -114,8 +118,38 @@ class Api:
         for s in self.phones.serials:
             row = self.runner.status(s)
             row.update(self.phones.info.get(s, {"model": s, "w": 0, "h": 0}))
+            row["hub"] = self.hub.running
             rows.append(row)
         return rows
+
+    def hive_status(self) -> dict:
+        return {"ok": True, "hub": self.hub.running, "url": self.hub.url}
+
+    def set_team(self, serial: str, team_id: str = "") -> dict:
+        return self.runner.set_hive(serial, team_id=team_id)
+
+    def launch_hive(self, team_id: str) -> dict:
+        """Start every phone in this team with shared table_id and bot_1..n."""
+        if self.local_only:
+            return {"ok": False, "error": "no phones in simulation"}
+        members = [
+            s for s in self.phones.serials
+            if self.runner.status(s).get("team_id") == team_id
+        ]
+        if len(members) < 2:
+            return {"ok": False, "error": "нужно минимум 2 телефона в одной команде"}
+        self.hub.start()
+        table_id = f"table_{int(time.time()) % 10000}"
+        out = {}
+        for idx, serial in enumerate(members):
+            self.runner.set_hive(
+                serial,
+                team_id=team_id,
+                agent_id=f"bot_{idx + 1}",
+                table_id=table_id,
+            )
+            out[serial] = self.runner.start(serial, tap=True)
+        return {"ok": True, "team_id": team_id, "table_id": table_id, "bots": out}
 
     def frame(self, serial: str, known: float = 0.0) -> Optional[dict]:
         """Newest screen as a data URL, or None when unchanged since `known`."""
@@ -204,7 +238,11 @@ def main() -> None:
         "Poker Bots", str(UI), js_api=api, width=1400, height=860, min_size=(900, 600),
         background_color="#0a0d14", confirm_close=True, maximized=True,
     )
-    window.events.closed += api.runner.stop_all
+    def _on_close() -> None:
+        api.runner.stop_all()
+        api.hub.stop()
+
+    window.events.closed += _on_close
     webview.start()
 
 

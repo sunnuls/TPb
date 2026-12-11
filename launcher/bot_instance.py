@@ -178,6 +178,11 @@ class BotInstance:
     # is set. See bridge/emulator/ for the backend implementation.
     _backend: Optional[Any] = field(default=None, repr=False)
 
+    # HIVE coordination identity (set by GUI before start)
+    hive_agent_id: str = ""
+    hive_team_id: str = ""
+    hive_table_id: str = ""
+
     # Internal state
     _running: bool = False
     _task: Optional[asyncio.Task] = field(default=None, repr=False)
@@ -1761,12 +1766,14 @@ class BotInstance:
                     self._current_hand_id = str(uuid.uuid4())[:8]
                     self._last_hand_num = hand_num  # type: ignore[attr-defined]
 
-                table_id = self.current_table or "table_unknown"
+                # use HIVE table_id from GUI if set, else fallback
+                table_id = self.hive_table_id or self.current_table or "table_unknown"
                 result = self._collusion_coordinator.coordinate_hand(
                     bot_id=self.bot_id,
                     table_id=table_id,
                     hand_id=self._current_hand_id,
                     hole_cards=hero_cards,
+                    team_id=self.hive_team_id or None,
                 )
                 if result and result.get("is_complete"):
                     known_opp_cards = [
@@ -1915,9 +1922,55 @@ class BotInstance:
             logger.warning("action execution error: %s", exc)
 
     async def _vision_solo_step(self, state: Any) -> None:
-        """Mobile table: decide from this bot's own view only and tap the button."""
+        """Mobile table: decide via HIVE coordination if available, else solo."""
         from sim_engine.vision_decision import decide as vision_decide
 
+        # HIVE path: share cards with coordinator, get collective decision
+        hero_cards = getattr(state, "hero_cards", [])
+        if hero_cards and self.hive_team_id and self._collusion_coordinator is not None:
+            try:
+                result = self._collusion_coordinator.coordinate_hand(
+                    bot_id=self.bot_id,
+                    table_id=self.hive_table_id or "table_unknown",
+                    hand_id=self._current_hand_id or "hand_0",
+                    hole_cards=list(hero_cards),
+                    team_id=self.hive_team_id,
+                )
+                if result and result.get("is_complete"):
+                    from sim_engine.collective_decision import (
+                        CollectiveDecisionEngine, CollectiveState, ActionType,
+                    )
+                    engine = CollectiveDecisionEngine(enable_full_collusion=True)
+                    cstate = CollectiveState(
+                        collective_cards=result["known_cards"],
+                        collective_equity=0.0,  # hub recalculates
+                        agent_count=len(result["known_cards"]) // 2,
+                        pot_size=getattr(state, "pot", 0.0),
+                        board=list(getattr(state, "board_cards", [])),
+                    )
+                    cdecision = engine.decide(cstate)
+                    # map collective action to button coords
+                    action_str = cdecision.action.value
+                    buttons = getattr(state, "buttons", {})
+                    xy = buttons.get(action_str)
+                    if xy:
+                        backend = self._get_emulator_backend()
+                        if backend:
+                            self._last_turn_time = time.time()
+                            logger.info(
+                                "Bot %s: HIVE collective → %s at %s",
+                                self.bot_id[:8], action_str, xy,
+                            )
+                            await self._wait_device_action(state)
+                            backend.click(xy[0], xy[1])
+                            self.stats.actions_executed += 1
+                            self.stats.decisions_made += 1
+                            await asyncio.sleep(2.0)
+                            return
+            except Exception as exc:
+                logger.debug("HIVE vision step fallback: %s", exc)
+
+        # fallback: solo decision
         choice = vision_decide(state)
         if choice is None:
             await asyncio.sleep(0.5)

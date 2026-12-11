@@ -548,6 +548,7 @@ def btn_hive(text: str, **kwargs):
 COLORS = {
     "bg_dark": BG_DARK,
     "bg_panel": BG_PANEL,
+    "bg_secondary": BG_PANEL,
     "bg_widget": BG_WIDGET,
     "bg_hover": BG_HOVER,
     "border": BORDER,

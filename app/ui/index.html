@@ -86,6 +86,13 @@ button svg { width: 15px; height: 15px; }
 .btn-primary:hover { background: linear-gradient(135deg, #4dfbb8, #7af3e0); }
 .btn-danger { color: var(--red); border-color: rgba(255, 93, 125, .35); background: rgba(255, 93, 125, .08); }
 .btn-danger:hover { background: rgba(255, 93, 125, .16); }
+.team-pick {
+  font: inherit; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line);
+  border-radius: 10px; padding: 8px 10px; width: 100%;
+}
+.team-row { display: flex; align-items: center; gap: 10px; margin: 4px 0 8px; }
+.team-row span { color: var(--muted); font-size: 11px; letter-spacing: .8px; text-transform: uppercase; }
 
 /* ---------- folders ---------- */
 main {
@@ -296,8 +303,10 @@ main::-webkit-scrollbar-thumb, .log::-webkit-scrollbar-thumb {
     <div class="stat"><span>Телефоны</span><b class="num" id="s-phones">0</b></div>
     <div class="stat"><span>Играют</span><b class="num" id="s-playing">0</b></div>
     <div class="stat big"><span>Итог сессии</span><b class="num" id="s-total">—</b><em class="num" id="s-delta"></em></div>
+    <div class="stat"><span>HIVE хаб</span><b class="num" id="s-hub">—</b></div>
   </div>
   <div class="actions">
+    <button id="hive-launch" title="Запустить телефоны одной команды через CentralHub">HIVE команда</button>
     <button id="open-simulation">Локальная симуляция</button>
     <button id="add-folder">Папка</button>
     <button class="btn-primary" id="all-play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>Играть все</button>
@@ -383,6 +392,14 @@ main::-webkit-scrollbar-thumb, .log::-webkit-scrollbar-thumb {
         <div class="pot"><span style="color:var(--muted);font-size:11px;letter-spacing:.8px">БАНК</span><b class="num k-pot">—</b></div>
       </div>
       <div class="decision"><span class="act">—</span><span class="why">Решений пока нет</span><span class="t num"></span></div>
+      <div class="team-row">
+        <span>Команда</span>
+        <select class="team-pick">
+          <option value="">Соло</option>
+          <option value="hive_1">Команда 1</option>
+          <option value="hive_2">Команда 2</option>
+        </select>
+      </div>
       <div class="controls">
         <button data-do="play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>Играть</button>
         <button data-do="watch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>Смотреть</button>
@@ -590,6 +607,10 @@ function makeCard(serial) {
     refresh();
   });
   el.querySelector(".reset").onclick = () => startBot(serial, true, true);
+  el.querySelector(".team-pick").onchange = async (e) => {
+    await api.set_team(serial, e.target.value);
+    refresh();
+  };
 
   el.querySelectorAll(".tabs button").forEach(b => b.onclick = () => {
     el.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
@@ -682,6 +703,9 @@ function update(c, d) {
   const banner = el.querySelector(".banner");
   banner.classList.toggle("show", d.state === "stopped_limit");
   banner.querySelector(".reason").textContent = "Остановлен: " + (d.stop_reason || "лимит сессии");
+
+  const team = el.querySelector(".team-pick");
+  if (team && team.value !== (d.team_id || "")) team.value = d.team_id || "";
 }
 
 async function refresh() {
@@ -709,6 +733,12 @@ async function refresh() {
   sub.textContent = start ? `старт ${fmt(start)}  ${signed(delta)}` : "";
   sub.className = "num " + (delta > 0 ? "pos" : delta < 0 ? "neg" : "");
   noteBank(now);
+  const hubOn = rows.some(d => d.hub);
+  const hub = document.getElementById("s-hub");
+  if (hub) {
+    hub.textContent = hubOn ? "он" : "выкл";
+    hub.className = "num " + (hubOn ? "pos" : "neg");
+  }
 }
 
 async function pollFrames() {
@@ -802,7 +832,7 @@ async function pollSimulation() {
       document.getElementById('simulation-panel').hidden = false;
       document.getElementById('grid').style.display = 'none';
       document.querySelector('.stats').style.display = 'none';
-      ['all-play', 'all-stop', 'add-folder', 'open-simulation', 'close-simulation'].forEach(id => {
+      ['all-play', 'all-stop', 'add-folder', 'open-simulation', 'close-simulation', 'hive-launch'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.hidden = true;
       });
@@ -840,6 +870,19 @@ window.addEventListener("pywebviewready", () => {
   api = window.pywebview.api;
   document.getElementById('open-simulation').onclick = () => showSimulation(document.getElementById('simulation-panel').hidden);
   document.getElementById('close-simulation').onclick = () => showSimulation(false);
+  document.getElementById('hive-launch').onclick = async () => {
+    const teams = [...new Set(Object.values(cards).map(c => (c.data && c.data.team_id) || "").filter(Boolean))];
+    if (!teams.length) {
+      toast("На карточках выбери «Команда 1» минимум на двух телефонах.");
+      return;
+    }
+    for (const team of teams) {
+      const r = await api.launch_hive(team);
+      if (!r.ok) toast(r.error || "HIVE не стартовал");
+      else toast(`HIVE ${team} · стол ${r.table_id}`);
+    }
+    refresh();
+  };
   document.getElementById('sim-start').onclick = async () => {
     const button = document.getElementById('sim-start');
     button.disabled = true;

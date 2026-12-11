@@ -84,6 +84,15 @@ current_hand: dict = {}
 last_decision = ""
 
 
+def _ensure_loop() -> asyncio.AbstractEventLoop:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return loop
+
+
 # ---------------------------------------------------------------------------
 # HIVE state
 # ---------------------------------------------------------------------------
@@ -98,7 +107,9 @@ class HiveClient:
         self.ws = None
         self.connected = False
         self.last_decision: dict | None = None
+        self._recv_queue: asyncio.Queue = asyncio.Queue()
         self._recv_task: asyncio.Task | None = None
+        self._send_lock = asyncio.Lock()
 
     async def connect(self) -> bool:
         try:
@@ -111,7 +122,6 @@ class HiveClient:
                 "state_data": {"team_id": self.team_id},
             }
             await self.ws.send(json.dumps(reg))
-            # wait for registration ack
             raw = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
             data = json.loads(raw)
             if data.get("status") == "success":
@@ -124,64 +134,84 @@ class HiveClient:
         return False
 
     async def _recv_loop(self) -> None:
-        """Background listener for hub messages (DECISION, STATE_SYNC, etc.)."""
+        """Background listener — puts messages into queue, no concurrent recv."""
         try:
             async for raw in self.ws:
                 try:
                     msg = json.loads(raw)
-                    t = msg.get("type") or msg.get("message_type")
-                    if t in ("DECISION", "decision"):
-                        data = msg.get("data") or msg
-                        if isinstance(data, str):
-                            # encrypted payload — skip for now, would need cipher
-                            continue
-                        agent_action = data.get("agent_id") == self.agent_id and data or None
-                        if not agent_action and "decisions" in data:
-                            agent_action = data["decisions"].get(self.agent_id)
-                        if agent_action:
-                            self.last_decision = agent_action
-                            print(
-                                f"[HIVE] decision for {self.agent_id}: "
-                                f"{agent_action.get('action', '?')} "
-                                f"(strategy={agent_action.get('strategy', '')})",
-                                flush=True,
-                            )
-                    elif t in ("STATE_SYNC", "state_sync", "COLLECTIVE_EQUITY", "collective_equity"):
-                        # informational — log equity
-                        eq = (msg.get("data") or {}).get("collective_equity")
-                        if eq is not None:
-                            print(f"[HIVE] collective equity: {eq:.1%}", flush=True)
+                    await self._recv_queue.put(msg)
                 except json.JSONDecodeError:
                     pass
         except Exception:
             self.connected = False
 
+    async def _process_queue(self):
+        """Process one message from queue (non-blocking)."""
+        try:
+            while not self._recv_queue.empty():
+                msg = await asyncio.wait_for(self._recv_queue.get(), timeout=0.01)
+                t = msg.get("type") or msg.get("message_type")
+                if t in ("DECISION", "decision"):
+                    data = msg.get("data") or msg
+                    if isinstance(data, str):
+                        continue
+                    decisions = data.get("decisions", {})
+                    agent_action = decisions.get(self.agent_id)
+                    if agent_action:
+                        self.last_decision = agent_action
+                        print(
+                            f"[HIVE] decision for {self.agent_id}: "
+                            f"{agent_action.get('action', '?')} "
+                            f"(strategy={agent_action.get('strategy', '')})",
+                            flush=True,
+                        )
+                elif t in ("STATE_SYNC", "state_sync", "COLLECTIVE_EQUITY", "collective_equity"):
+                    eq = (msg.get("data") or {}).get("collective_equity")
+                    if eq is not None:
+                        print(f"[HIVE] collective equity: {eq:.1%}", flush=True)
+        except asyncio.TimeoutError:
+            pass
+
     async def share_cards(self, hole_cards: list[str], board: list[str],
                           pot: float, stack: float, hand_id: str) -> dict | None:
-        """Send hole cards to hub and return the response (if any)."""
+        """Send hole cards to hub and return the response."""
         if not self.connected or self.ws is None:
             return None
-        try:
-            msg = {
-                "agent_id": self.agent_id,
-                "message_type": "card_share",
-                "environment_id": self.table_id,
-                "state_data": {
-                    "hole_cards": list(hole_cards),
-                    "board": list(board),
-                    "pot": pot,
-                    "stack": stack,
-                    "hand_id": hand_id,
-                    "team_id": self.team_id,
-                },
-            }
-            await self.ws.send(json.dumps(msg))
-            raw = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
-            return json.loads(raw)
-        except Exception as e:
-            print(f"[HIVE] share_cards error: {e}", flush=True)
-            self.connected = False
-            return None
+
+        async with self._send_lock:
+            try:
+                msg = {
+                    "agent_id": self.agent_id,
+                    "message_type": "card_share",
+                    "environment_id": self.table_id,
+                    "state_data": {
+                        "hole_cards": list(hole_cards),
+                        "board": list(board),
+                        "pot": pot,
+                        "stack": stack,
+                        "hand_id": hand_id,
+                        "team_id": self.team_id,
+                    },
+                }
+                await self.ws.send(json.dumps(msg))
+
+                # wait for CARD_SHARE_RESULT or DECISION
+                for _ in range(100):  # 10 seconds max
+                    await asyncio.sleep(0.1)
+                    try:
+                        while not self._recv_queue.empty():
+                            resp = await asyncio.wait_for(self._recv_queue.get(), timeout=0.01)
+                            t = resp.get("type") or resp.get("message_type")
+                            if t in ("CARD_SHARE_RESULT", "DECISION"):
+                                return resp
+                    except asyncio.TimeoutError:
+                        pass
+
+                return None
+            except Exception as e:
+                print(f"[HIVE] share_cards error: {e}", flush=True)
+                self.connected = False
+                return None
 
     async def close(self) -> None:
         self.connected = False
@@ -248,6 +278,20 @@ def _track_hand(state, choice, save_dir):
         current_hand["actions"].append(act)
 
 
+def _join_field(val) -> str:
+    if not val:
+        return ""
+    if isinstance(val, dict):
+        val = val.values()
+    parts = []
+    for x in val:
+        if isinstance(x, (list, tuple)):
+            parts.append(str(x[0]) if x else "")
+        else:
+            parts.append(str(x))
+    return " ".join(parts)
+
+
 def _report(save_dir):
     last = hands[-REPORT_EVERY:]
     delta = [h["end"] - h["start"] for h in last]
@@ -257,9 +301,12 @@ def _report(save_dir):
         f"(stack {hands[-1]['end']:.0f} from {session_start_stack:.0f}), last {REPORT_EVERY}: {sum(delta):+.0f}"
     ]
     for h, d in zip(last, delta):
+        hero_str = _join_field(h.get("hero", []))
+        board_str = _join_field(h.get("board", []))
+        actions_str = _join_field(h.get("actions", []))
         lines.append(
-            f"   {' '.join(h['hero']):6s} board {' '.join(h['board']):15s} "
-            f"{' '.join(h['actions']):40s} {d:+.0f}"
+            f"   {hero_str:6s} board {board_str:15s} "
+            f"{actions_str:40s} {d:+.0f}"
         )
     text = "\n".join(lines)
     print(text, flush=True)
@@ -331,16 +378,15 @@ def _read_frame(phone, engine):
 # ---------------------------------------------------------------------------
 # decision logic (solo or HIVE)
 # ---------------------------------------------------------------------------
-def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "object | None":
-    """
-    Try HIVE collective decision first.
-    Falls back to solo decide() if hub unavailable or no response.
-    """
-    if hive is None or not hive.connected or not state.hero_cards:
+def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "Decision | None":
+    """Try HIVE collective decision first, fallback to solo."""
+    from sim_engine.vision_decision import decide as solo_decide
+
+    if hive is None or not hive.connected or not getattr(state, "hero_cards", []):
         return solo_decide(state)
 
     # send cards to hub
-    resp = asyncio.get_event_loop().run_until_complete(
+    resp = _ensure_loop().run_until_complete(
         hive.share_cards(
             hole_cards=list(state.hero_cards),
             board=list(state.board_cards),
@@ -350,30 +396,24 @@ def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "object
         )
     )
 
-    # if hub returned a collective decision for us, use it
+    # if hub returned a collective decision
     if resp and isinstance(resp, dict):
         data = resp.get("data") or resp
         if isinstance(data, str):
             data = {}
-        decisions = data.get("decisions", {})
-        my = decisions.get(hive.agent_id)
-        if my:
-            action_str = my.get("action", "fold")
-            try:
-                action = ActionType(action_str)
-            except ValueError:
-                action = ActionType.FOLD
-            # build a CollectiveDecision-like object compatible with the rest of the code
-            from sim_engine.collective_decision import CollectiveDecision, LineType
-            return CollectiveDecision(
-                action=action,
-                line_type=LineType.AGGRESSIVE if action in (ActionType.RAISE, ActionType.ALL_IN, ActionType.BET) else LineType.PROTECTIVE,
-                bet_size=my.get("amount"),
-                reasoning=f"HIVE collective: {action_str} (equity={data.get('collective_equity', 0):.1%})",
-                confidence=0.9,
-            )
 
-    # no collective decision yet — fall back to solo
+        # check for collective equity
+        hive_equity = data.get("collective_equity")
+
+        # check for individual decision
+        decisions = data.get("decisions", {})
+        my_decision = decisions.get(hive.agent_id)
+
+        if my_decision:
+            from sim_engine.vision_decision import decide as hive_decide
+            return hive_decide(state, hive_equity=hive_equity, hive_decision=my_decision)
+
+    # fallback to solo
     return solo_decide(state)
 
 
@@ -526,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.agent_id:
         hive = HiveClient(args.hub, args.agent_id, args.team_id, args.table_id)
         try:
-            ok = asyncio.get_event_loop().run_until_complete(hive.connect())
+            ok = _ensure_loop().run_until_complete(hive.connect())
             if not ok:
                 print("[HIVE] connection failed — running in SOLO mode", flush=True)
                 hive = None
@@ -548,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         if hive:
-            asyncio.get_event_loop().run_until_complete(hive.close())
+            _ensure_loop().run_until_complete(hive.close())
     return 0
 
 

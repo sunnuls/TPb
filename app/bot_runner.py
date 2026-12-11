@@ -53,6 +53,9 @@ class _Bot:
         self.proc: Optional[subprocess.Popen] = None
         self.want_running = False
         self.tap = True
+        self.hive_agent_id = ""
+        self.hive_team_id = ""
+        self.hive_table_id = ""
         self.restart_at = 0.0
         self.started_at = 0.0
         self.lines: Deque[tuple[int, str]] = collections.deque(maxlen=LOG_KEEP)
@@ -100,6 +103,13 @@ class BotRunner:
         self._spawn(bot)
         return {"ok": True}
 
+    def set_hive(self, serial: str, team_id: str = "", agent_id: str = "", table_id: str = "") -> dict:
+        bot = self._bot(serial)
+        bot.hive_team_id = team_id
+        bot.hive_agent_id = agent_id
+        bot.hive_table_id = table_id
+        return {"ok": True, "team_id": team_id, "agent_id": agent_id, "table_id": table_id}
+
     def stop(self, serial: str) -> dict:
         bot = self._bot(serial)
         bot.want_running = False
@@ -129,6 +139,13 @@ class BotRunner:
                "--interval", "0.2"]
         if bot.tap:
             cmd.append("--tap")
+        if bot.hive_agent_id:
+            cmd.extend([
+                "--agent-id", bot.hive_agent_id,
+                "--team-id", bot.hive_team_id or "hive_1",
+                "--table-id", bot.hive_table_id or "table_1",
+                "--hub", "ws://localhost:8765",
+            ])
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         bot.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, encoding="utf-8", errors="replace", env=env,
@@ -205,6 +222,9 @@ class BotRunner:
             "last_decision": st.get("last_decision", ""),
             "has_frame": (bot.dir / "latest.jpg").exists(),
             "frame_time": st.get("time", 0),
+            "team_id": bot.hive_team_id,
+            "agent_id": bot.hive_agent_id,
+            "hive": bool(bot.hive_agent_id),
         }
 
     def log_since(self, serial: str, since: int) -> dict:

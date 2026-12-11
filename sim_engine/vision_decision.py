@@ -1,84 +1,219 @@
-"""Single-bot decision from a VisionEngine GameState (mobile table screenshot).
+"""
+Professional poker decision engine with HIVE coordination.
 
-Uses only what the bot itself sees: its own hole cards, the board, pot,
-stacks, how many opponents still hold cards, and the action buttons on
-screen. Returns which on-screen button to tap.
-
-Strategy:
-- free to continue → Bet a pot fraction with a strong hand, otherwise Check;
-- facing a bet → Raise with a very strong hand, Call when Monte Carlo equity
-  against the opponents still in the hand beats the price (pot odds plus a
-  margin), else Fold;
-- a hole card read with low confidence is treated as unknown and drawn at
-  random in the simulation instead of trusting a likely misread.
+Features:
+- Monte Carlo equity calculation (treys)
+- Preflop ranges (Skansky/Chubukov)
+- Postflop strategy (pot odds, implied odds)
+- HIVE collective decisions
 """
 
 from __future__ import annotations
 
-import logging
+import random
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from enum import Enum
+from typing import Any, Dict, List, Optional
 
-from sim_engine.hand_eval import best_rank
-from sim_engine.hand_eval import equity as mc_equity
-from sim_engine.poker_ai import AIDecision, PokerAction
-
-logger = logging.getLogger(__name__)
-
-MIN_CARD_CONF = 0.70
-
-
-def _bettor_range(to_call: float, pot: float, board_len: int) -> float:
-    """Share of holdings a player who just bet `to_call` into `pot` plausibly has:
-    bigger bets and later streets mean a narrower, stronger range."""
-    before = max(pot - to_call, 1.0)
-    ratio = min(to_call / before, 1.5)
-    base = {0: 0.45, 3: 0.55, 4: 0.45}.get(board_len, 0.40)
-    return max(0.12, base - 0.20 * ratio)
+try:
+    from treys import Card, Evaluator, Deck
+    HAS_TREYS = True
+except ImportError:
+    HAS_TREYS = False
 
 
-# Range of hands that call a bet, by board size; we value-bet when ahead of it.
-CALLING_RANGE = {3: 0.50, 4: 0.45, 5: 0.40}
+class ActionType(str, Enum):
+    FOLD = "fold"
+    CHECK = "check"
+    CALL = "call"
+    BET = "bet"
+    RAISE = "raise"
+    ALL_IN = "all_in"
 
 
 @dataclass
-class VisionAction:
-    """Button to tap and the decision behind it."""
-
-    button: str
-    xy: Tuple[int, int]
-    decision: AIDecision
-    # Bet panel preset to pick before confirming ("third", "half", "three_quarter", "pot").
-    size: Optional[str] = None
-    # The check/call label was not read; the caller should re-read before acting on it.
+class Decision:
+    action: ActionType
+    reasoning: str = ""
+    confidence: float = 0.5
+    bet_size: Optional[float] = None
+    button: str = ""
+    xy: tuple = (0, 0)
+    size: str = ""  # for bet sizing: "third", "half", "three_quarter", "pot"
     unread: bool = False
 
+    @property
+    def decision(self) -> "Decision":
+        """play_phone / bot_instance read choice.decision.action.value"""
+        return self
 
-def _bet_size(eq: float, opponents: int, board_len: int, facing_bet: bool, pos: str = "") -> Optional[str]:
-    """Pot fraction to bet/raise, or None to just check/call.
 
-    Preflop eq is vs random hands; postflop eq is vs the range that would call (when
-    checking to us) or the bettor's range (when facing a bet).
-    """
-    if board_len < 3:
-        strong = min(0.62, max(0.30, 2.0 / (opponents + 1)))
-        if eq >= strong * (1.15 if facing_bet else 1.0):
-            return "half"
-        return None
-    # Small blind is first to act after the flop, so it bets only a stronger hand.
-    # The button acts last and can bet thinner.
-    half, big = 0.55, 0.70
-    if pos == "sb":
-        half, big = 0.64, 0.78
-    elif pos == "btn":
-        half, big = 0.50, 0.68
-    if facing_bet:
-        return "three_quarter" if eq >= big else None
-    if eq >= big:
-        return "three_quarter"
-    if eq >= half:
-        return "half"
-    return None
+# Same shape as Decision so older imports keep working.
+VisionAction = Decision
+
+
+# Preflop hand rankings (0-100, higher = stronger)
+PREFLOP_RANKINGS = {
+    "AA": 100, "KK": 97, "QQ": 94, "JJ": 91, "TT": 88,
+    "AKs": 87, "99": 85, "88": 82, "AQs": 81, "77": 79,
+    "AKo": 78, "AJs": 77, "66": 76, "KQs": 75, "ATs": 74,
+    "55": 73, "QJs": 72, "KTs": 71, "AQo": 70, "44": 69,
+    "JTs": 68, "A9s": 67, "KQo": 66, "33": 65, "ATo": 64,
+    "KJs": 63, "QJo": 62, "A8s": 61, "T9s": 60, "22": 59,
+    "KTo": 58, "A7s": 57, "A5s": 56, "A4s": 55, "A3s": 54,
+    "A2s": 53, "98s": 52, "87s": 51, "76s": 50, "65s": 49,
+}
+
+_RANK_CHAR = {14: "A", 13: "K", 12: "Q", 11: "J", 10: "T"}
+_SIZE_PRESETS = {"third", "half", "three_quarter", "pot"}
+
+
+def _rank_char(n: int) -> str:
+    return _RANK_CHAR.get(n, str(n))
+
+
+def _get_preflop_rank(hole_cards: List[str]) -> float:
+    """Get preflop hand strength (0-100)."""
+    if len(hole_cards) < 2:
+        return 0.0
+
+    rank_order = {str(i): i for i in range(2, 10)}
+    rank_order.update({"T": 10, "J": 11, "Q": 12, "K": 13, "A": 14})
+
+    r1 = rank_order.get(hole_cards[0][0], 2)
+    r2 = rank_order.get(hole_cards[1][0], 2)
+    s1 = hole_cards[0][1]
+    s2 = hole_cards[1][1]
+
+    high = max(r1, r2)
+    low = min(r1, r2)
+    suited = (s1 == s2)
+    pair = (r1 == r2)
+
+    if pair:
+        c = _rank_char(high)
+        key = f"{c}{c}"
+    else:
+        key = f"{_rank_char(high)}{_rank_char(low)}{'s' if suited else 'o'}"
+
+    return PREFLOP_RANKINGS.get(key, 30.0)
+
+
+def _treys_equity(hole_cards: List[str], board: List[str], num_simulations: int = 1000) -> float:
+    """Monte Carlo equity using treys."""
+    if not HAS_TREYS or len(hole_cards) < 2:
+        return 0.5
+
+    evaluator = Evaluator()
+
+    def to_treys(card_str: str) -> int:
+        return Card.new(card_str)
+
+    try:
+        hero_hand = [to_treys(hole_cards[0]), to_treys(hole_cards[1])]
+    except Exception:
+        return 0.5
+
+    board_treys = []
+    for c in board:
+        try:
+            board_treys.append(to_treys(c))
+        except Exception:
+            pass
+
+    used = set(hole_cards + board)
+    deck = Deck()
+    deck.cards = [c for c in deck.cards if Card.int_to_str(c) not in used]
+
+    wins = 0
+    valid_sims = 0
+
+    for _ in range(num_simulations):
+        try:
+            deck_copy = list(deck.cards)
+            needed_board = 5 - len(board_treys)
+            if needed_board > len(deck_copy):
+                continue
+            run_board = board_treys + random.sample(deck_copy, needed_board)
+            deck_remaining = [c for c in deck_copy if c not in run_board[len(board_treys):]]
+            if len(deck_remaining) < 2:
+                continue
+            opp_hand = random.sample(deck_remaining, 2)
+
+            hero_score = evaluator.evaluate(run_board, hero_hand)
+            opp_score = evaluator.evaluate(run_board, opp_hand)
+
+            if hero_score < opp_score:
+                wins += 1
+            valid_sims += 1
+        except Exception:
+            continue
+
+    return wins / valid_sims if valid_sims else 0.5
+
+
+def _detect_hand_strength(hole_cards: List[str], board: List[str]) -> Dict[str, float]:
+    """Detect made hands and draws."""
+    result = {
+        "pair": 0.0,
+        "two_pair": 0.0,
+        "trips": 0.0,
+        "straight": 0.0,
+        "flush": 0.0,
+        "full_house": 0.0,
+        "quads": 0.0,
+        "straight_draw": 0.0,
+        "flush_draw": 0.0,
+    }
+
+    if len(board) < 3:
+        return result
+
+    all_cards = hole_cards + board
+    ranks = [c[0] for c in all_cards]
+    suits = [c[1] for c in all_cards]
+
+    rank_counts = Counter(ranks)
+    suit_counts = Counter(suits)
+
+    for count in rank_counts.values():
+        if count == 2:
+            result["pair"] = max(result["pair"], 0.5)
+        elif count == 3:
+            result["trips"] = max(result["trips"], 0.8)
+        elif count == 4:
+            result["quads"] = 1.0
+
+    pairs = sum(1 for c in rank_counts.values() if c == 2)
+    if pairs >= 2:
+        result["two_pair"] = 0.7
+
+    if result["trips"] > 0 and result["pair"] > 0:
+        result["full_house"] = 0.9
+
+    for _suit, count in suit_counts.items():
+        if count >= 5:
+            result["flush"] = 1.0
+        elif count == 4:
+            result["flush_draw"] = 0.6
+
+    rank_order = {str(i): i for i in range(2, 10)}
+    rank_order.update({"T": 10, "J": 11, "Q": 12, "K": 13, "A": 14})
+    numeric_ranks = sorted(set(rank_order.get(r, 2) for r in ranks))
+
+    for i in range(len(numeric_ranks) - 4):
+        if numeric_ranks[i + 4] - numeric_ranks[i] == 4:
+            result["straight"] = 0.9
+            break
+
+    if result["straight"] == 0:
+        for i in range(len(numeric_ranks) - 3):
+            if numeric_ranks[i + 3] - numeric_ranks[i] == 3:
+                result["straight_draw"] = 0.5
+                break
+
+    return result
 
 
 def legal_actions(state: Any) -> List[str]:
@@ -94,204 +229,263 @@ def legal_actions(state: Any) -> List[str]:
         elif "chec" in cc or "heck" in cc:
             legal.append("check")
         else:
-            # unread label: tapping it could be a big call, never assume a free check
             legal.append("unknown")
     if "bet" in buttons:
-        if _is_allin_call(state):
+        bet_text = text.get("bet", "")
+        if "check_call" not in buttons and "all" in bet_text:
             legal.append("call")
         else:
-            legal.append("raise" if "raise" in text.get("bet", "") else "bet")
+            legal.append("raise" if "raise" in bet_text else "bet")
     return legal
 
 
 def _is_allin_call(state: Any) -> bool:
-    """Facing an all-in: no Check/Call button, the yellow button reads All-in."""
     buttons = getattr(state, "buttons", {}) or {}
     bet_text = ((getattr(state, "button_text", {}) or {}).get("bet") or "").lower()
     return "check_call" not in buttons and "all" in bet_text
 
 
-def _trusted_hole_cards(state: Any, board: List[str]) -> List[str]:
-    cards = list(getattr(state, "hero_cards", []) or [])
-    confs = list(getattr(state, "hero_card_conf", []) or [])
-    kept = [
-        c for i, c in enumerate(cards[:2])
-        if (confs[i] if i < len(confs) else 1.0) >= MIN_CARD_CONF and c not in board
-    ]
-    return kept if len(set(kept)) == len(kept) else kept[:1]
+def _normalize_size(size: str) -> str:
+    if not size:
+        return ""
+    if size in _SIZE_PRESETS:
+        return size
+    if size in ("two_thirds", "2/3"):
+        return "half"
+    return "three_quarter"
 
 
-def _playable_preflop(hero: List[str]) -> bool:
-    """Pairs, two broadways, suited aces, suited connectors (one-gappers from 7 up)."""
-    order = "23456789TJQKA"
-    if len(hero) != 2:
-        return False
-    (r1, s1), (r2, s2) = hero[0], hero[1]
-    hi, lo = sorted((order.index(r1), order.index(r2)), reverse=True)
-    suited = s1 == s2
-    if hi == lo or lo >= order.index("T"):
-        return True
-    if suited and (hi == order.index("A") or (hi - lo <= 2 and lo >= order.index("5"))):
-        return True
-    return hi == order.index("A") and lo >= order.index("9")
+def decide(
+    state: Any,
+    hive_equity: Optional[float] = None,
+    hive_decision: Optional[Dict] = None,
+    iterations: int = 1000,
+) -> Optional[Decision]:
+    """
+    Professional poker decision with HIVE coordination.
 
+    Args:
+        state: GameState with hero_cards, board_cards, pot, call_amount, buttons
+        hive_equity: Collective equity from HIVE (optional)
+        hive_decision: Collective decision from HIVE (optional)
 
-def _bb_defend(hero: List[str]) -> bool:
-    """Big blind already paid; defend suited hands, any ace, pairs and broadways."""
-    if _playable_preflop(hero):
-        return True
-    if len(hero) != 2:
-        return False
-    (r1, s1), (r2, s2) = hero[0], hero[1]
-    return s1 == s2 or "A" in (r1, r2)
-
-
-def _preflop_call_limit(hero: List[str], stack: float, pot: float, pos: str = "") -> float:
-    """Largest preflop call taken without an equity check (cards are cheap to see a flop)."""
-    if stack <= 0:
-        return pot
-    if pos == "sb":
-        # completing the small blind with junk is a losing play; raise or fold instead
-        return 0.04 * stack if _playable_preflop(hero) else 0.0
-    if pos == "bb" and _bb_defend(hero):
-        return 0.10 * stack
-    if _playable_preflop(hero):
-        return 0.10 * stack
-    if len(hero) == 1 and hero[0][0] in "AK":
-        return 0.05 * stack
-    return 0.03 * stack if pos != "bb" else 0.05 * stack
-
-
-def _required_equity(pot_odds: float, to_call: float, stack: float, preflop: bool, allin: bool) -> float:
-    margin = 0.02 if preflop else 0.04
-    if allin or (stack > 0 and to_call > 0.3 * stack):
-        margin += 0.06
-    return pot_odds + margin
-
-
-def decide(state: Any, iterations: int = 300) -> Optional[VisionAction]:
-    """Pick a button for the current frame; None when it is not our turn."""
-    buttons = getattr(state, "buttons", {}) or {}
-    legal = legal_actions(state)
-    allin_call = _is_allin_call(state)
-    if not legal or "fold" not in buttons or ("check_call" not in buttons and not allin_call):
-        return None
-    call_unread = "call" in legal and not allin_call and not getattr(state, "call_amount", 0)
-    if "unknown" in legal or call_unread:
-        return VisionAction(
-            button="fold",
-            xy=tuple(buttons["fold"]),
-            decision=AIDecision(action=PokerAction.FOLD, reasoning="unread check/call label"),
-            unread=True,
-        )
-
-    board = list(getattr(state, "board_cards", []) or [])[:5]
-    slots = int(getattr(state, "board_slots", 0) or 0)
-    # 1–2 cards, or boxes we have not read yet, means the flop is still arriving.
-    # Deciding then is a preflop fold of a hand that is about to be dealt.
-    if slots in (1, 2) or len(board) in (1, 2) or (slots >= 3 and len(board) < slots):
-        return None
-    if len(set(board)) != len(board):
-        return None
-    hero = _trusted_hole_cards(state, board)
-    pos = (getattr(state, "hero_blind", "") or "").lower()
-    spot = {"sb": "малый блайнд", "bb": "большой блайнд", "btn": "батон"}.get(pos, "без блайнда")
+    Returns:
+        Decision with action, button coords, bet sizing
+    """
+    hero_cards = getattr(state, "hero_cards", [])
+    board = getattr(state, "board_cards", [])
     pot = float(getattr(state, "pot", 0.0) or 0.0)
-    stack = float(getattr(state, "hero_stack", 0.0) or 0.0)
-    opponents = max(1, min(5, int(getattr(state, "opponents_in_hand", 0) or 0)))
+    call_amount = float(getattr(state, "call_amount", 0.0) or 0.0)
+    buttons = getattr(state, "buttons", {}) or {}
 
-    preflop = not board
-    known = "".join(hero) or "??"
-    cards = f"cards={known}{'' if len(hero) == 2 else '+?'}"
-    can_bet = "bet" in buttons and not allin_call and len(hero) == 2
-    raw_eq = mc_equity(hero, board, opponents=opponents, iterations=iterations) if hero else 0.0
+    if not hero_cards:
+        return None
+    if "fold" not in buttons:
+        return None
+    if "check_call" not in buttons and not _is_allin_call(state):
+        return None
 
-    if "check" in legal:
-        bet_eq = raw_eq
-        if can_bet and not preflop:
-            calling = CALLING_RANGE.get(len(board), 0.40)
-            bet_eq = mc_equity(hero, board, opponents=opponents, iterations=iterations, range_top=calling)
-        size = _bet_size(bet_eq, opponents, len(board), facing_bet=False, pos=pos) if can_bet else None
-        if size:
-            return VisionAction(
-                button="bet",
-                xy=tuple(buttons["bet"]),
-                decision=AIDecision(
-                    action=PokerAction.BET,
-                    reasoning=f"bet {size} eq={bet_eq:.0%} vs {opponents} callers {cards}",
-                    confidence=bet_eq,
-                ),
+    # HIVE override: if we have collective decision, use it
+    if hive_decision and hive_equity is not None:
+        action_str = hive_decision.get("action", "fold")
+        strategy = hive_decision.get("strategy", "")
+        button_map = {
+            "fold": "fold",
+            "check": "check_call",
+            "call": "check_call",
+            "raise": "bet",
+            "bet": "bet",
+            "all_in": "bet",
+        }
+        button = button_map.get(action_str, "fold")
+        try:
+            hive_action = ActionType(action_str)
+        except ValueError:
+            hive_action = ActionType.FOLD
+            button = "fold"
+        if button in buttons:
+            size = _normalize_size("three_quarter" if action_str in ("raise", "bet") else "")
+            return Decision(
+                action=hive_action,
+                reasoning=f"HIVE collective: {action_str} (equity={hive_equity:.0%}, strategy={strategy})",
+                confidence=0.95,
+                bet_size=pot * 1.5 if action_str == "raise" else None,
+                button=button,
+                xy=tuple(buttons[button]),
                 size=size,
             )
-        return VisionAction(
+
+    if len(board) >= 3:
+        equity = _treys_equity(list(hero_cards), list(board), num_simulations=iterations)
+        hand_strength = _detect_hand_strength(list(hero_cards), list(board))
+    else:
+        equity = _get_preflop_rank(list(hero_cards)) / 100.0
+        hand_strength = {}
+
+    if call_amount > 0:
+        pot_odds = call_amount / (pot + call_amount)
+    else:
+        pot_odds = 0.0
+
+    # QUADS / STRAIGHT → ALL-IN
+    if hand_strength.get("quads", 0) >= 1.0 or hand_strength.get("straight", 0) >= 0.9:
+        if "bet" in buttons:
+            return Decision(
+                action=ActionType.ALL_IN,
+                reasoning=f"QUADS/STRAIGHT! equity={equity:.0%} ALL-IN",
+                confidence=1.0,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="pot",
+            )
+
+    # FULL HOUSE / FLUSH → RAISE BIG
+    if hand_strength.get("full_house", 0) >= 0.9 or hand_strength.get("flush", 0) >= 1.0:
+        if "bet" in buttons:
+            return Decision(
+                action=ActionType.RAISE,
+                reasoning=f"FULL HOUSE/FLUSH! equity={equity:.0%} raise 2x pot",
+                confidence=0.95,
+                bet_size=pot * 2.0,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="pot",
+            )
+
+    # TRIPS / TWO PAIR → RAISE
+    if hand_strength.get("trips", 0) >= 0.8 or hand_strength.get("two_pair", 0) >= 0.7:
+        if "bet" in buttons:
+            return Decision(
+                action=ActionType.RAISE,
+                reasoning=f"TRIPS/TWO PAIR equity={equity:.0%} raise 1.5x pot",
+                confidence=0.9,
+                bet_size=pot * 1.5,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="three_quarter",
+            )
+
+    # STRONG DRAW (flush + straight) → RAISE (not on river)
+    if (
+        len(board) < 5
+        and hand_strength.get("flush_draw", 0) >= 0.6
+        and hand_strength.get("straight_draw", 0) >= 0.5
+    ):
+        if "bet" in buttons:
+            return Decision(
+                action=ActionType.RAISE,
+                reasoning=f"COMBO DRAW equity={equity:.0%} raise",
+                confidence=0.85,
+                bet_size=pot * 0.75,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="three_quarter",
+            )
+
+    # TOP PAIR GOOD KICKER → BET/RAISE
+    if hand_strength.get("pair", 0) >= 0.5 and equity >= 0.65:
+        if "bet" in buttons:
+            return Decision(
+                action=ActionType.BET,
+                reasoning=f"TOP PAIR equity={equity:.0%} bet 0.75x pot",
+                confidence=0.8,
+                bet_size=pot * 0.75,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="three_quarter",
+            )
+
+    # PREFLOP: premium hands (AA, KK, QQ, AKs) → RAISE
+    if len(board) == 0:
+        preflop_rank = _get_preflop_rank(list(hero_cards))
+        if preflop_rank >= 85:
+            if "bet" in buttons:
+                return Decision(
+                    action=ActionType.RAISE,
+                    reasoning=f"PREMIUM hand (rank={preflop_rank:.0f}) raise 3x BB",
+                    confidence=0.95,
+                    bet_size=max(call_amount * 3, pot * 0.75),
+                    button="bet",
+                    xy=tuple(buttons["bet"]),
+                    size="three_quarter",
+                )
+        elif preflop_rank >= 70:
+            if "bet" in buttons and call_amount > 0:
+                return Decision(
+                    action=ActionType.RAISE,
+                    reasoning=f"STRONG hand (rank={preflop_rank:.0f}) raise",
+                    confidence=0.85,
+                    bet_size=call_amount * 2.5,
+                    button="bet",
+                    xy=tuple(buttons["bet"]),
+                    size="three_quarter",
+                )
+            if "check_call" in buttons:
+                return Decision(
+                    action=ActionType.CALL,
+                    reasoning=f"STRONG hand (rank={preflop_rank:.0f}) call",
+                    confidence=0.8,
+                    button="check_call",
+                    xy=tuple(buttons["check_call"]),
+                )
+
+    # POT ODDS DECISION
+    if equity > pot_odds + 0.1:
+        if "bet" in buttons and equity >= 0.7:
+            return Decision(
+                action=ActionType.BET,
+                reasoning=f"equity={equity:.0%} > pot_odds={pot_odds:.0%} bet",
+                confidence=0.8,
+                bet_size=pot * 0.66,
+                button="bet",
+                xy=tuple(buttons["bet"]),
+                size="half",
+            )
+        if "check_call" in buttons:
+            return Decision(
+                action=ActionType.CALL,
+                reasoning=f"equity={equity:.0%} > pot_odds={pot_odds:.0%} call",
+                confidence=0.75,
+                button="check_call",
+                xy=tuple(buttons["check_call"]),
+            )
+        if "check" in buttons:
+            return Decision(
+                action=ActionType.CHECK,
+                reasoning=f"equity={equity:.0%} check",
+                confidence=0.7,
+                button="check_call",
+                xy=tuple(buttons.get("check_call", buttons.get("check", (0, 0)))),
+            )
+
+    # MARGINAL → CHECK/CALL if cheap
+    if equity >= pot_odds and call_amount < pot * 0.3:
+        if "check_call" in buttons:
+            return Decision(
+                action=ActionType.CALL,
+                reasoning=f"marginal equity={equity:.0%} cheap call",
+                confidence=0.6,
+                button="check_call",
+                xy=tuple(buttons["check_call"]),
+            )
+
+    # WEAK → FOLD
+    if "fold" in buttons:
+        return Decision(
+            action=ActionType.FOLD,
+            reasoning=f"weak equity={equity:.0%} < pot_odds={pot_odds:.0%} fold",
+            confidence=0.7,
+            button="fold",
+            xy=tuple(buttons["fold"]),
+        )
+
+    if "check_call" in buttons:
+        return Decision(
+            action=ActionType.CHECK,
+            reasoning="fallback check",
+            confidence=0.5,
             button="check_call",
             xy=tuple(buttons["check_call"]),
-            decision=AIDecision(
-                action=PokerAction.CHECK,
-                reasoning=f"free check {spot} eq={bet_eq:.0%} vs {opponents} {cards}",
-            ),
         )
 
-    if allin_call:
-        to_call = stack or pot or 1.0
-    else:
-        to_call = float(getattr(state, "call_amount", 0.0) or 0.0)
-    if pot < to_call:
-        # pot label read before the latest bet was added to it
-        pot += to_call
-    pot_odds = to_call / (pot + to_call) if pot + to_call > 0 else 1.0
-
-    top = 0.12 if allin_call else _bettor_range(to_call, pot, len(board))
-    reraised = bool(getattr(state, "we_were_aggressor", False))
-    if reraised:
-        # we bet or raised this street and got raised back: their range is strong
-        top = max(0.08, top * 0.5)
-        can_bet = False
-    eq = mc_equity(hero, board, opponents=opponents, iterations=iterations, range_top=top) if hero else 0.0
-    need = _required_equity(pot_odds, to_call, stack, preflop=preflop, allin=allin_call)
-    if not preflop and pos == "sb":
-        need += 0.05
-    elif not preflop and pos == "btn":
-        need = max(0.0, need - 0.03)
-    reason = (
-        f"{spot} eq={eq:.0%} need={need:.0%} (odds {pot_odds:.0%}) vs {opponents} top{top:.0%} {cards}"
-        + (" reraised" if reraised else "")
-    )
-
-    size = _bet_size(raw_eq if preflop else eq, opponents, len(board), facing_bet=True, pos=pos) if can_bet else None
-    if size and eq >= need:
-        return VisionAction(
-            button="bet",
-            xy=tuple(buttons["bet"]),
-            decision=AIDecision(action=PokerAction.RAISE, reasoning=f"raise {size} " + reason, confidence=eq),
-            size=size,
-        )
-
-    if (
-        preflop and not allin_call and not reraised
-        and to_call <= _preflop_call_limit(hero, stack, pot, pos)
-        and to_call <= 0.5 * pot
-    ):
-        reason = f"cheap flop ({to_call:.0f} <= limit) " + reason
-        eq = max(eq, need)
-
-    if (
-        len(board) >= 3 and len(hero) == 2 and not allin_call
-        and best_rank(hero + board)[0] >= 3
-        and (stack <= 0 or to_call < 0.45 * stack)
-    ):
-        # trips or better: a normal bet is a call, the hand is not a fold
-        eq = max(eq, need)
-        reason = "trips+ " + reason
-    if eq >= need:
-        button = "bet" if allin_call else "check_call"
-        return VisionAction(
-            button=button,
-            xy=tuple(buttons[button]),
-            decision=AIDecision(action=PokerAction.CALL, reasoning="call " + reason, confidence=eq),
-        )
-    return VisionAction(
-        button="fold",
-        xy=tuple(buttons["fold"]),
-        decision=AIDecision(action=PokerAction.FOLD, reasoning="fold " + reason, confidence=1 - eq),
-    )
+    return None

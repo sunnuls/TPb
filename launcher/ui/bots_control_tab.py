@@ -10,6 +10,7 @@ Top strip: ToggleSwitch (LIVE/STOP) + HIVE launch + Emergency Stop.
 """
 
 import logging
+import time
 from typing import List, Optional
 
 try:
@@ -220,6 +221,8 @@ if PYQT_AVAILABLE:
             # Forward to lobby panel so it can use real CoinPoker HWND
             if hasattr(self, "lobby_panel"):
                 self.lobby_panel.set_accounts(accounts)
+            if hasattr(self, "hive_groups"):
+                self.hive_groups.set_accounts(accounts)
 
         def set_bot_manager(self, m) -> None:
             self._bot_manager = m
@@ -311,7 +314,14 @@ if PYQT_AVAILABLE:
             )
             self.inner_tabs.addTab(self.hive_sessions, "HIVE Sessions")
 
-            # Tab 4: Session History
+            # Tab 4: HIVE Groups (drag&drop team builder)
+            from launcher.ui.hive_groups_widget import HiveGroupsWidget
+            self.hive_groups = HiveGroupsWidget()
+            self.hive_groups.set_accounts(self.accounts)
+            self.hive_groups.launch_team.connect(self._on_hive_group_launch)
+            self.inner_tabs.addTab(self.hive_groups, "HIVE Groups")
+
+            # Tab 5: Session History
             self.session_history = SessionHistoryWidget()
             self.inner_tabs.addTab(self.session_history, "History")
 
@@ -627,6 +637,33 @@ if PYQT_AVAILABLE:
 
             # Switch to HIVE Sessions tab so user sees activity
             self.inner_tabs.setCurrentIndex(2)
+
+        def _on_hive_group_launch(self, team_id: str, account_ids: list) -> None:
+            """Launch all bots in a HIVE team with coordination."""
+            if self._bot_manager is None:
+                return
+
+            table_id = f"table_{int(time.time()) % 10000}"
+
+            for idx, aid in enumerate(account_ids):
+                bot = self._bot_manager.get_bot_by_account(aid)
+                if bot is None:
+                    account = next((a for a in self.accounts if a.account_id == aid), None)
+                    if account:
+                        from launcher.models.roi_config import ROIConfig
+                        bot = self._bot_manager.create_bot(account, ROIConfig(account_id=aid))
+
+                if bot:
+                    bot.hive_agent_id = f"bot_{idx + 1}"
+                    bot.hive_team_id = team_id
+                    bot.hive_table_id = table_id
+                    self._bot_manager.start_bot(bot.bot_id)
+
+            self.inner_tabs.setCurrentIndex(2)
+            logger.info(
+                "HIVE launched: team=%s table=%s bots=%s",
+                team_id, table_id, len(account_ids),
+            )
 
         def _on_stop_all(self) -> None:
             if self._bot_manager is None:
