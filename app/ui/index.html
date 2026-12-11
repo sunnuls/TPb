@@ -276,6 +276,7 @@ main::-webkit-scrollbar-thumb, .log::-webkit-scrollbar-thumb {
 }
 #simulation-panel { margin:24px; padding:24px; border:1px solid #335950; border-radius:22px; background:#10191b; }
 #simulation-panel[hidden] { display:none; }
+#simulation-panel .sim-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; }
 #simulation-panel .sim-controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin:16px 0; }
 #simulation-panel input { width:90px; padding:8px; background:#182326; color:white; border:1px solid #52645f; border-radius:8px; }
 #simulation-summary { margin:14px 0; color:#63e6be; }
@@ -305,7 +306,10 @@ main::-webkit-scrollbar-thumb, .log::-webkit-scrollbar-thumb {
 </header>
 
 <section id="simulation-panel" hidden>
-  <h2>Локальный учебный стол · командная стратегия</h2>
+  <div class="sim-head">
+    <h2>Локальный учебный стол · командная стратегия</h2>
+    <button type="button" id="close-simulation">К телефонам</button>
+  </div>
   <p>Два командных бота и программный соперник. Только учебные фишки и сгенерированные карты.</p>
   <p>Упрощённые правила: анте 1, продолжение за 2 на каждой улице, без рейзов и побочных банков.
     Координатор оставляет в раздаче сильнейшую активную руку команды. Это демонстрационная стратегия, не оценка прибыльности.</p>
@@ -774,16 +778,34 @@ function loop() {
 }
 
 let simulationBusy = false;
+let simView = false;
+let localOnlyApp = false;
+
+function showSimulation(on) {
+  simView = on;
+  document.getElementById('simulation-panel').hidden = !on;
+  document.getElementById('grid').style.display = on ? 'none' : '';
+  const openBtn = document.getElementById('open-simulation');
+  const closeBtn = document.getElementById('close-simulation');
+  openBtn.textContent = on ? 'К телефонам' : 'Локальная симуляция';
+  closeBtn.hidden = localOnlyApp;
+  if (on) pollSimulation();
+}
+
 async function pollSimulation() {
   if (!api || simulationBusy) return;
   simulationBusy = true;
   try {
     const s = await api.simulation_status();
     if (s.local_only) {
+      localOnlyApp = true;
       document.getElementById('simulation-panel').hidden = false;
       document.getElementById('grid').style.display = 'none';
       document.querySelector('.stats').style.display = 'none';
-      ['all-play', 'all-stop', 'add-folder'].forEach(id => document.getElementById(id).hidden = true);
+      ['all-play', 'all-stop', 'add-folder', 'open-simulation', 'close-simulation'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.hidden = true;
+      });
       document.querySelector('.brand small').textContent = 'Локальная симуляция · телефонные процессы отключены';
     }
     const t = s.table;
@@ -816,10 +838,8 @@ async function pollSimulation() {
 
 window.addEventListener("pywebviewready", () => {
   api = window.pywebview.api;
-  document.getElementById('open-simulation').onclick = () => {
-    document.getElementById('simulation-panel').hidden = false;
-    pollSimulation();
-  };
+  document.getElementById('open-simulation').onclick = () => showSimulation(document.getElementById('simulation-panel').hidden);
+  document.getElementById('close-simulation').onclick = () => showSimulation(false);
   document.getElementById('sim-start').onclick = async () => {
     const button = document.getElementById('sim-start');
     button.disabled = true;

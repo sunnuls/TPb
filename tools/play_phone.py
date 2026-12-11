@@ -1,17 +1,19 @@
-"""Play one table on a phone over ADB with the solo vision bot.
+"""
+Play one table on a phone over ADB with HIVE-coordinated vision bot.
 
-You open the table yourself. The script screenshots the phone, reads the
-table and, when action buttons appear, picks fold / check / call and taps it.
+Solo mode (no hub):
+    python tools/play_phone.py --serial e2d0507 --tap
+
+HIVE mode (connects to CentralHub, shares cards, gets collective decisions):
+    python tools/play_phone.py --serial e2d0507 --tap --agent-id bot_1 --team-id hive_1 --table-id table_1
 
 Without --tap it only prints what it would press.
-
-  python tools/play_phone.py --serial e2d0507          # watch only
-  python tools/play_phone.py --serial e2d0507 --tap    # really taps
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import sys
@@ -26,9 +28,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge.emulator.adb_backend import ADBBackend  # noqa: E402
 from bridge.safety import SafetyConfig, SafetyFramework, SafetyMode  # noqa: E402
 from bridge.vision.yolo_engine import VisionEngine, find_words  # noqa: E402
-from sim_engine.vision_decision import decide  # noqa: E402
+from sim_engine.vision_decision import decide as solo_decide  # noqa: E402
+from sim_engine.collective_decision import (  # noqa: E402
+    CollectiveDecisionEngine,
+    CollectiveState,
+    ActionType,
+)
 
 
+# ---------------------------------------------------------------------------
+# args
+# ---------------------------------------------------------------------------
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--serial", required=True)
@@ -40,56 +50,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="stop when the stack falls below this share of the session start")
     p.add_argument("--take-profit", type=float, default=1.5,
                    help="stop when the stack reaches this multiple of the session start")
+    # HIVE coordination
+    p.add_argument("--agent-id", default="", help="Bot ID for CentralHub (empty = solo mode)")
+    p.add_argument("--team-id", default="hive_team_1", help="Team identifier")
+    p.add_argument("--table-id", default="table_1", help="Table / environment identifier")
+    p.add_argument("--hub", default="ws://localhost:8765", help="CentralHub WebSocket URL")
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    global STOP_FILE
-    args = parse_args(argv)
-    if args.save_dir:
-        STOP_FILE = Path(args.save_dir) / "STOPPED"
-    if STOP_FILE.exists():
-        print(f"{STOP_FILE} exists ({STOP_FILE.read_text().strip()}) - delete it to play again")
-        return 3
-    logging.basicConfig(
-        level=logging.WARNING,
-        format="%(asctime)s %(name)s %(message)s",
-        filename=args.log or None,
-    )
-    mode = SafetyMode.UNSAFE if args.tap else SafetyMode.DRY_RUN
-    safety = SafetyFramework(SafetyConfig(mode=mode, enable_kill_switch=False))
-    phone = ADBBackend(serial=args.serial, safety=safety)
-    engine = VisionEngine.from_config(
-        yaml.safe_load(open("config/bots.yaml", encoding="utf-8"))
-    )
-    engine.fast_text = True
-    if engine.detector._stub or engine.classifier._stub:
-        # a failed torch load leaves the bot blind (no turns → sat out for inactivity)
-        print("model load failed - exiting so the runner restarts", flush=True)
-        return 1
-    print(f"phone={args.serial} tap={'ON' if args.tap else 'off (watch only)'}  Ctrl+C to stop")
-    save_dir = Path(args.save_dir) if args.save_dir else None
-    if save_dir:
-        save_dir.mkdir(parents=True, exist_ok=True)
-
-    last_key = None
-    turn = 0
-    while True:
-        try:
-            last_key, turn = _step(args, phone, engine, save_dir, last_key, turn)
-        except (Exception, SystemExit):
-            print("step error:\n" + traceback.format_exc(), flush=True)
-            time.sleep(2)
-
-
-session = time.strftime("%m%d_%H%M")
-# No turn for this long usually means a win/info popup covers the table.
-IDLE_TAP_SEC = 60
-JOIN_CHECK_SEC = 20
-last_action_at = time.time()
-last_join_check = 0.0
-unread_retries = 0
-# Written on stop-loss / take-profit; the runner script will not restart while it exists.
+# ---------------------------------------------------------------------------
+# globals
+# ---------------------------------------------------------------------------
 STOP_FILE = Path("runs/live_play/STOPPED")
 session_start_stack = 0.0
 
@@ -97,10 +68,136 @@ session_start_stack = 0.0
 PRESET_X = {"third": 0.121, "half": 0.281, "three_quarter": 0.432, "pot": 0.585}
 PRESET_Y = 0.936
 
+# No turn for this long usually means a win/info popup covers the table.
+IDLE_TAP_SEC = 60
+JOIN_CHECK_SEC = 20
+last_action_at = time.time()
+last_join_check = 0.0
+unread_retries = 0
 
+hand_pot = {"hero": None, "board": 0, "pot": 0.0}
+aggressor_streets: set = set()
+
+REPORT_EVERY = 5
+hands: list = []
+current_hand: dict = {}
+last_decision = ""
+
+
+# ---------------------------------------------------------------------------
+# HIVE state
+# ---------------------------------------------------------------------------
+class HiveClient:
+    """Async WebSocket client that talks to CentralHub."""
+
+    def __init__(self, hub_url: str, agent_id: str, team_id: str, table_id: str):
+        self.hub_url = hub_url
+        self.agent_id = agent_id
+        self.team_id = team_id
+        self.table_id = table_id
+        self.ws = None
+        self.connected = False
+        self.last_decision: dict | None = None
+        self._recv_task: asyncio.Task | None = None
+
+    async def connect(self) -> bool:
+        try:
+            import websockets
+            self.ws = await websockets.connect(self.hub_url, ping_interval=20, ping_timeout=30)
+            reg = {
+                "agent_id": self.agent_id,
+                "message_type": "register",
+                "environment_id": self.table_id,
+                "state_data": {"team_id": self.team_id},
+            }
+            await self.ws.send(json.dumps(reg))
+            # wait for registration ack
+            raw = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
+            data = json.loads(raw)
+            if data.get("status") == "success":
+                self.connected = True
+                print(f"[HIVE] registered as {self.agent_id} in env {self.table_id}", flush=True)
+                self._recv_task = asyncio.create_task(self._recv_loop())
+                return True
+        except Exception as e:
+            print(f"[HIVE] connect failed: {e}", flush=True)
+        return False
+
+    async def _recv_loop(self) -> None:
+        """Background listener for hub messages (DECISION, STATE_SYNC, etc.)."""
+        try:
+            async for raw in self.ws:
+                try:
+                    msg = json.loads(raw)
+                    t = msg.get("type") or msg.get("message_type")
+                    if t in ("DECISION", "decision"):
+                        data = msg.get("data") or msg
+                        if isinstance(data, str):
+                            # encrypted payload — skip for now, would need cipher
+                            continue
+                        agent_action = data.get("agent_id") == self.agent_id and data or None
+                        if not agent_action and "decisions" in data:
+                            agent_action = data["decisions"].get(self.agent_id)
+                        if agent_action:
+                            self.last_decision = agent_action
+                            print(
+                                f"[HIVE] decision for {self.agent_id}: "
+                                f"{agent_action.get('action', '?')} "
+                                f"(strategy={agent_action.get('strategy', '')})",
+                                flush=True,
+                            )
+                    elif t in ("STATE_SYNC", "state_sync", "COLLECTIVE_EQUITY", "collective_equity"):
+                        # informational — log equity
+                        eq = (msg.get("data") or {}).get("collective_equity")
+                        if eq is not None:
+                            print(f"[HIVE] collective equity: {eq:.1%}", flush=True)
+                except json.JSONDecodeError:
+                    pass
+        except Exception:
+            self.connected = False
+
+    async def share_cards(self, hole_cards: list[str], board: list[str],
+                          pot: float, stack: float, hand_id: str) -> dict | None:
+        """Send hole cards to hub and return the response (if any)."""
+        if not self.connected or self.ws is None:
+            return None
+        try:
+            msg = {
+                "agent_id": self.agent_id,
+                "message_type": "card_share",
+                "environment_id": self.table_id,
+                "state_data": {
+                    "hole_cards": list(hole_cards),
+                    "board": list(board),
+                    "pot": pot,
+                    "stack": stack,
+                    "hand_id": hand_id,
+                    "team_id": self.team_id,
+                },
+            }
+            await self.ws.send(json.dumps(msg))
+            raw = await asyncio.wait_for(self.ws.recv(), timeout=5.0)
+            return json.loads(raw)
+        except Exception as e:
+            print(f"[HIVE] share_cards error: {e}", flush=True)
+            self.connected = False
+            return None
+
+    async def close(self) -> None:
+        self.connected = False
+        if self._recv_task:
+            self._recv_task.cancel()
+        if self.ws:
+            try:
+                await self.ws.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# helpers (unchanged from original)
+# ---------------------------------------------------------------------------
 def _is_preaction(image, xy) -> bool:
-    """Pre-action buttons (X/F, Call N, Call Any) shown during others' turns are dark grey;
-    our real Fold button is red."""
     x, y = xy
     patch = image[max(0, y - 12): y + 12, max(0, x - 30): x + 30]
     if patch.size == 0:
@@ -109,13 +206,7 @@ def _is_preaction(image, xy) -> bool:
     return float(hsv[..., 1].mean()) < 60
 
 
-hand_pot = {"hero": None, "board": 0, "pot": 0.0}
-# (hole cards, board size) where we already bet or raised
-aggressor_streets: set = set()
-
-
 def _fix_pot(state):
-    """Within one hand the pot only grows; a smaller OCR read is a misread."""
     hero = tuple(state.hero_cards)
     board = len(state.board_cards)
     same_hand = hero and hero == hand_pot["hero"] and board >= hand_pot["board"]
@@ -125,12 +216,9 @@ def _fix_pot(state):
         state.pot = prev
     stack = state.hero_stack or hand_pot.get("stack", 0.0)
     if not same_hand and stack and state.pot > 3 * stack + 2 * state.call_amount:
-        # new hand: a pot several times our stack is a misread (missing decimal point, merged digits)
         state.pot = 0.0
     if hero:
         hand_pot.update(hero=hero, board=board, pot=max(state.pot, hand_pot["pot"] if same_hand else 0.0))
-    # A zero or a sudden drop below 20% is usually an OCR slip. Keep the last real stack
-    # so the session total does not fall to 0 between reads.
     last = hand_pot.get("stack", 0.0)
     if last and state.hero_stack <= 0:
         state.hero_stack = last
@@ -141,14 +229,7 @@ def _fix_pot(state):
         hand_pot.update(stack=state.hero_stack, low_reads=0)
 
 
-REPORT_EVERY = 5
-hands: list = []  # finished hands: {"hero", "board", "actions", "start", "end"}
-current_hand: dict = {}
-
-
 def _track_hand(state, choice, save_dir):
-    """Group decisions into hands; every REPORT_EVERY finished hands print and log a report.
-    A hand's result is the stack at our first decision of the next hand minus at this one."""
     hero = tuple(state.hero_cards)
     if not hero:
         return
@@ -187,11 +268,7 @@ def _report(save_dir):
             f.write(text + "\n")
 
 
-last_decision = ""
-
-
 def _publish(args, save_dir, image, state, choice, paused):
-    """Latest frame and status for the dashboard (written atomically)."""
     global last_decision
     if not save_dir:
         return
@@ -209,6 +286,7 @@ def _publish(args, save_dir, image, state, choice, paused):
         tmp.replace(save_dir / "latest.jpg")
     status = {
         "serial": args.serial,
+        "agent_id": args.agent_id,
         "time": time.time(),
         "tap": args.tap,
         "paused": paused,
@@ -221,6 +299,7 @@ def _publish(args, save_dir, image, state, choice, paused):
         "hands": len(hands),
         "our_turn": choice is not None,
         "last_decision": last_decision,
+        "hive_mode": bool(args.agent_id),
     }
     tmp = save_dir / "status.tmp.json"
     tmp.write_text(json.dumps(status), encoding="utf-8")
@@ -228,7 +307,6 @@ def _publish(args, save_dir, image, state, choice, paused):
 
 
 def _bet(phone, shape, choice):
-    """Open the bet panel, pick a pot-fraction preset, confirm with the same button."""
     h, w = shape[:2]
     preset = (int(w * PRESET_X[choice.size]), int(h * PRESET_Y))
     phone.click(*choice.xy)
@@ -250,32 +328,90 @@ def _read_frame(phone, engine):
     return image, state
 
 
-def _step(args, phone, engine, save_dir, last_key, turn):
-    """One screenshot → decision → tap. Returns updated (last_key, turn)."""
+# ---------------------------------------------------------------------------
+# decision logic (solo or HIVE)
+# ---------------------------------------------------------------------------
+def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "object | None":
+    """
+    Try HIVE collective decision first.
+    Falls back to solo decide() if hub unavailable or no response.
+    """
+    if hive is None or not hive.connected or not state.hero_cards:
+        return solo_decide(state)
+
+    # send cards to hub
+    resp = asyncio.get_event_loop().run_until_complete(
+        hive.share_cards(
+            hole_cards=list(state.hero_cards),
+            board=list(state.board_cards),
+            pot=state.pot,
+            stack=state.hero_stack,
+            hand_id=hand_id,
+        )
+    )
+
+    # if hub returned a collective decision for us, use it
+    if resp and isinstance(resp, dict):
+        data = resp.get("data") or resp
+        if isinstance(data, str):
+            data = {}
+        decisions = data.get("decisions", {})
+        my = decisions.get(hive.agent_id)
+        if my:
+            action_str = my.get("action", "fold")
+            try:
+                action = ActionType(action_str)
+            except ValueError:
+                action = ActionType.FOLD
+            # build a CollectiveDecision-like object compatible with the rest of the code
+            from sim_engine.collective_decision import CollectiveDecision, LineType
+            return CollectiveDecision(
+                action=action,
+                line_type=LineType.AGGRESSIVE if action in (ActionType.RAISE, ActionType.ALL_IN, ActionType.BET) else LineType.PROTECTIVE,
+                bet_size=my.get("amount"),
+                reasoning=f"HIVE collective: {action_str} (equity={data.get('collective_equity', 0):.1%})",
+                confidence=0.9,
+            )
+
+    # no collective decision yet — fall back to solo
+    return solo_decide(state)
+
+
+# ---------------------------------------------------------------------------
+# step
+# ---------------------------------------------------------------------------
+def _step(args, phone, engine, save_dir, last_key, turn, hive: HiveClient | None, hand_id_holder: list):
+    global last_action_at, last_join_check, unread_retries, session_start_stack, last_decision
+
     image, state = _read_frame(phone, engine)
     if image is None:
         print("no screenshot — is the phone connected?", flush=True)
         time.sleep(3)
         return last_key, turn
+
     paused = bool(save_dir and (save_dir / "PAUSE").exists())
     if paused:
-        # paused from the dashboard: keep watching, never tap
         state.buttons = {}
+
     street = (tuple(state.hero_cards), len(state.board_cards))
     state.we_were_aggressor = street in aggressor_streets
-    choice = decide(state)
+
+    # detect new hand → new hand_id
+    hero = tuple(state.hero_cards)
+    if hero and (not hand_id_holder[0] or (last_key and hero != last_key[0])):
+        hand_id_holder[0] = f"hand_{int(time.time())}"
+
+    choice = _make_hive_decision(state, hive, hand_id_holder[0])
+
     if choice is not None and choice.size:
         aggressor_streets.add(street)
+
     if choice is None:
-        global last_action_at, last_join_check
         if state.buttons:
-            # buttons are up: never poke the table center while a decision is due
             last_action_at = time.time()
         idle = time.time() - last_action_at
         if args.tap and idle > JOIN_CHECK_SEC and time.time() - last_join_check > JOIN_CHECK_SEC:
             last_join_check = time.time()
-            # sat out for inactivity: the table shows a "Join now" button
-            # ("Join Similar" sits in the top bar and is excluded by the height check)
             xy = find_words(image, ("join", "rejoin"))
             if xy and xy[1] > image.shape[0] * 0.15:
                 if save_dir:
@@ -297,7 +433,7 @@ def _step(args, phone, engine, save_dir, last_key, turn):
         except OSError:
             pass
         return None, turn
-    global unread_retries, session_start_stack
+
     if choice.unread and unread_retries < 1:
         unread_retries += 1
         print(f"   check/call label unread, re-reading ({unread_retries})", flush=True)
@@ -308,7 +444,6 @@ def _step(args, phone, engine, save_dir, last_key, turn):
         if not session_start_stack:
             session_start_stack = state.hero_stack
         elif state.hero_stack > session_start_stack * 5:
-            # the first read was a fragment (198 instead of 196000), not a win
             session_start_stack = state.hero_stack
         ratio = state.hero_stack / session_start_stack
         if ratio < args.stop_loss or ratio >= args.take_profit:
@@ -318,7 +453,6 @@ def _step(args, phone, engine, save_dir, last_key, turn):
             print(msg + " - stopping, leave the table", flush=True)
             raise KeyboardInterrupt
 
-    # Press before any screenshot save. The timer does not wait for the log.
     last_action_at = time.time()
     if args.tap and choice.size:
         _bet(phone, image.shape, choice)
@@ -332,7 +466,7 @@ def _step(args, phone, engine, save_dir, last_key, turn):
         turn += 1
         if save_dir:
             cv2.imwrite(
-                str(save_dir / f"{session}_{turn:04d}_{choice.decision.action.value}.png"), image
+                str(save_dir / f"{time.strftime('%m%d_%H%M')}_{turn:04d}_{choice.decision.action.value}.png"), image
             )
         print(
             f"#{turn} {time.strftime('%H:%M:%S')} hero={state.hero_cards} "
@@ -349,6 +483,73 @@ def _step(args, phone, engine, save_dir, last_key, turn):
     if args.tap:
         time.sleep(0.15)
     return key, turn
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    global STOP_FILE
+    args = parse_args(argv)
+
+    if args.save_dir:
+        STOP_FILE = Path(args.save_dir) / "STOPPED"
+    if STOP_FILE.exists():
+        print(f"{STOP_FILE} exists ({STOP_FILE.read_text().strip()}) - delete it to play again")
+        return 3
+
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(name)s %(message)s",
+        filename=args.log or None,
+    )
+
+    mode = SafetyMode.UNSAFE if args.tap else SafetyMode.DRY_RUN
+    safety = SafetyFramework(SafetyConfig(mode=mode, enable_kill_switch=False))
+    phone = ADBBackend(serial=args.serial, safety=safety)
+    engine = VisionEngine.from_config(
+        yaml.safe_load(open("config/bots.yaml", encoding="utf-8"))
+    )
+    engine.fast_text = True
+    if engine.detector._stub or engine.classifier._stub:
+        print("model load failed - exiting so the runner restarts", flush=True)
+        return 1
+
+    print(f"phone={args.serial} tap={'ON' if args.tap else 'off (watch only)'}  Ctrl+C to stop", flush=True)
+
+    save_dir = Path(args.save_dir) if args.save_dir else None
+    if save_dir:
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+    # HIVE client setup
+    hive: HiveClient | None = None
+    if args.agent_id:
+        hive = HiveClient(args.hub, args.agent_id, args.team_id, args.table_id)
+        try:
+            ok = asyncio.get_event_loop().run_until_complete(hive.connect())
+            if not ok:
+                print("[HIVE] connection failed — running in SOLO mode", flush=True)
+                hive = None
+        except Exception as e:
+            print(f"[HIVE] connection error: {e} — running in SOLO mode", flush=True)
+            hive = None
+    else:
+        print("[SOLO] no --agent-id provided, running without CentralHub", flush=True)
+
+    hand_id_holder: list[str] = [""]
+    last_key = None
+    turn = 0
+
+    try:
+        while True:
+            last_key, turn = _step(args, phone, engine, save_dir, last_key, turn, hive, hand_id_holder)
+    except (Exception, SystemExit):
+        print("step error:\n" + traceback.format_exc(), flush=True)
+        return 1
+    finally:
+        if hive:
+            asyncio.get_event_loop().run_until_complete(hive.close())
+    return 0
 
 
 if __name__ == "__main__":
