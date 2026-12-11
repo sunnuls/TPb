@@ -195,18 +195,19 @@ class HiveClient:
                 }
                 await self.ws.send(json.dumps(msg))
 
-                # wait for CARD_SHARE_RESULT or DECISION
-                for _ in range(100):  # 10 seconds max
-                    await asyncio.sleep(0.1)
+                # clock is short — do not sit on the hub (was 10s)
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline:
                     try:
-                        while not self._recv_queue.empty():
-                            resp = await asyncio.wait_for(self._recv_queue.get(), timeout=0.01)
-                            t = resp.get("type") or resp.get("message_type")
-                            if t in ("CARD_SHARE_RESULT", "DECISION"):
-                                return resp
+                        resp = await asyncio.wait_for(
+                            self._recv_queue.get(),
+                            timeout=max(0.01, deadline - time.monotonic()),
+                        )
                     except asyncio.TimeoutError:
-                        pass
-
+                        break
+                    t = resp.get("type") or resp.get("message_type")
+                    if t in ("CARD_SHARE_RESULT", "DECISION"):
+                        return resp
                 return None
             except Exception as e:
                 print(f"[HIVE] share_cards error: {e}", flush=True)
@@ -376,45 +377,65 @@ def _read_frame(phone, engine):
 
 
 # ---------------------------------------------------------------------------
-# decision logic (solo or HIVE)
+# decision logic (HIVE only)
 # ---------------------------------------------------------------------------
 def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "Decision | None":
-    """Try HIVE collective decision first, fallback to solo."""
-    from sim_engine.vision_decision import decide as solo_decide
+    """HIVE coordination ONLY — no solo fallback."""
+    from sim_engine.vision_decision import decide as hive_decide
 
-    if hive is None or not hive.connected or not getattr(state, "hero_cards", []):
-        return solo_decide(state)
+    if hive is None or not hive.connected:
+        print("[HIVE] not connected — waiting for hub", flush=True)
+        return None  # не играть пока хаб не подключен
 
-    # send cards to hub
+    hero_cards = getattr(state, "hero_cards", [])
+    if not hero_cards:
+        return None
+
+    # Отправляем карты в хаб (макс 0.5 сек ожидания)
+    start = time.time()
     resp = _ensure_loop().run_until_complete(
         hive.share_cards(
-            hole_cards=list(state.hero_cards),
+            hole_cards=list(hero_cards),
             board=list(state.board_cards),
             pot=state.pot,
             stack=state.hero_stack,
             hand_id=hand_id,
         )
     )
+    elapsed = time.time() - start
 
-    # if hub returned a collective decision
-    if resp and isinstance(resp, dict):
-        data = resp.get("data") or resp
-        if isinstance(data, str):
-            data = {}
+    if resp is None:
+        print(f"[HIVE] no response after {elapsed:.2f}s — FOLD (safety)", flush=True)
+        # Если хаб не ответил — фолд (безопаснее чем играть индивидуально)
+        buttons = getattr(state, "buttons", {})
+        if "fold" in buttons:
+            from sim_engine.vision_decision import Decision, ActionType
+            return Decision(
+                action=ActionType.FOLD,
+                reasoning=f"HIVE timeout ({elapsed:.2f}s) — safety fold",
+                confidence=0.5,
+                button="fold",
+                xy=buttons["fold"],
+            )
+        return None
 
-        # check for collective equity
-        hive_equity = data.get("collective_equity")
+    # Парсим ответ от хаба
+    data = resp.get("data") or resp
+    if isinstance(data, str):
+        data = {}
 
-        # check for individual decision
-        decisions = data.get("decisions", {})
-        my_decision = decisions.get(hive.agent_id)
+    hive_equity = data.get("collective_equity")
+    decisions = data.get("decisions", {})
+    my_decision = decisions.get(hive.agent_id)
 
-        if my_decision:
-            from sim_engine.vision_decision import decide as hive_decide
-            return hive_decide(state, hive_equity=hive_equity, hive_decision=my_decision)
+    if my_decision:
+        return hive_decide(state, hive_equity=hive_equity, hive_decision=my_decision)
 
-    # fallback to solo
-    return solo_decide(state)
+    # Если хаб ответил но без индивидуального решения — используем collective equity
+    if hive_equity is not None:
+        return hive_decide(state, hive_equity=hive_equity)
+
+    return None
 
 
 # ---------------------------------------------------------------------------

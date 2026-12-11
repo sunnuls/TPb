@@ -19,8 +19,24 @@ from typing import Any, Dict, List, Optional
 try:
     from treys import Card, Evaluator, Deck
     HAS_TREYS = True
+    _EVALUATOR = Evaluator()
 except ImportError:
     HAS_TREYS = False
+    _EVALUATOR = None
+
+_EQ_CACHE: Dict[tuple, float] = {}
+_equity_cache: Dict[tuple, float] = {}
+MC_ITERS = 120
+
+PREFLOP_EQUITY_CACHE = {
+    "AA": 0.85, "KK": 0.82, "QQ": 0.80, "JJ": 0.77, "TT": 0.75,
+    "AKs": 0.67, "AQs": 0.66, "AJs": 0.65, "ATs": 0.64,
+    "AKo": 0.65, "AQo": 0.64, "AJo": 0.63,
+    "99": 0.72, "88": 0.69, "77": 0.66, "66": 0.63,
+    "KQs": 0.63, "KJs": 0.62, "KTs": 0.61,
+    "QJs": 0.60, "QTs": 0.59, "JTs": 0.58,
+    "T9s": 0.57, "98s": 0.56, "87s": 0.55, "76s": 0.54,
+}
 
 
 class ActionType(str, Enum):
@@ -73,6 +89,30 @@ def _rank_char(n: int) -> str:
     return _RANK_CHAR.get(n, str(n))
 
 
+def _get_preflop_equity_fast(hole_cards: List[str]) -> float:
+    """Мгновенный lookup без Monte Carlo."""
+    if len(hole_cards) < 2:
+        return 0.5
+
+    rank_order = {str(i): i for i in range(2, 10)}
+    rank_order.update({"T": 10, "J": 11, "Q": 12, "K": 13, "A": 14})
+
+    r1, r2 = rank_order.get(hole_cards[0][0], 2), rank_order.get(hole_cards[1][0], 2)
+    s1, s2 = hole_cards[0][1], hole_cards[1][1]
+
+    high, low = max(r1, r2), min(r1, r2)
+    suited = (s1 == s2)
+
+    rank_char = {14: "A", 13: "K", 12: "Q", 11: "J", 10: "T"}
+
+    if r1 == r2:
+        key = f"{rank_char.get(high, str(high))}{rank_char.get(high, str(high))}"
+    else:
+        key = f"{rank_char.get(high, str(high))}{rank_char.get(low, str(low))}{'s' if suited else 'o'}"
+
+    return PREFLOP_EQUITY_CACHE.get(key, 0.5)
+
+
 def _get_preflop_rank(hole_cards: List[str]) -> float:
     """Get preflop hand strength (0-100)."""
     if len(hole_cards) < 2:
@@ -100,57 +140,50 @@ def _get_preflop_rank(hole_cards: List[str]) -> float:
     return PREFLOP_RANKINGS.get(key, 30.0)
 
 
-def _treys_equity(hole_cards: List[str], board: List[str], num_simulations: int = 1000) -> float:
-    """Monte Carlo equity using treys."""
-    if not HAS_TREYS or len(hole_cards) < 2:
+def _treys_equity(hole_cards: List[str], board: List[str], num_simulations: int = MC_ITERS) -> float:
+    """Monte Carlo equity using treys. Cached per hole+board so the same street is free."""
+    if not HAS_TREYS or _EVALUATOR is None or len(hole_cards) < 2:
         return 0.5
 
-    evaluator = Evaluator()
-
-    def to_treys(card_str: str) -> int:
-        return Card.new(card_str)
+    key = (hole_cards[0], hole_cards[1], tuple(board))
+    cached = _EQ_CACHE.get(key)
+    if cached is not None:
+        return cached
 
     try:
-        hero_hand = [to_treys(hole_cards[0]), to_treys(hole_cards[1])]
+        hero_hand = [Card.new(hole_cards[0]), Card.new(hole_cards[1])]
     except Exception:
         return 0.5
 
     board_treys = []
     for c in board:
         try:
-            board_treys.append(to_treys(c))
+            board_treys.append(Card.new(c))
         except Exception:
             pass
 
     used = set(hole_cards + board)
-    deck = Deck()
-    deck.cards = [c for c in deck.cards if Card.int_to_str(c) not in used]
+    pool = [c for c in Deck().cards if Card.int_to_str(c) not in used]
+    needed_board = 5 - len(board_treys)
+    take = needed_board + 2
+    if len(pool) < take:
+        return 0.5
 
     wins = 0
-    valid_sims = 0
+    n = min(int(num_simulations), MC_ITERS)
+    for _ in range(n):
+        picked = random.sample(pool, take)
+        run_board = board_treys + picked[:needed_board]
+        opp_hand = picked[needed_board:]
+        if _EVALUATOR.evaluate(run_board, hero_hand) < _EVALUATOR.evaluate(run_board, opp_hand):
+            wins += 1
 
-    for _ in range(num_simulations):
-        try:
-            deck_copy = list(deck.cards)
-            needed_board = 5 - len(board_treys)
-            if needed_board > len(deck_copy):
-                continue
-            run_board = board_treys + random.sample(deck_copy, needed_board)
-            deck_remaining = [c for c in deck_copy if c not in run_board[len(board_treys):]]
-            if len(deck_remaining) < 2:
-                continue
-            opp_hand = random.sample(deck_remaining, 2)
-
-            hero_score = evaluator.evaluate(run_board, hero_hand)
-            opp_score = evaluator.evaluate(run_board, opp_hand)
-
-            if hero_score < opp_score:
-                wins += 1
-            valid_sims += 1
-        except Exception:
-            continue
-
-    return wins / valid_sims if valid_sims else 0.5
+    eq = wins / n if n else 0.5
+    _EQ_CACHE[key] = eq
+    if len(_EQ_CACHE) > 400:
+        _EQ_CACHE.clear()
+        _EQ_CACHE[key] = eq
+    return eq
 
 
 def _detect_hand_strength(hole_cards: List[str], board: List[str]) -> Dict[str, float]:
@@ -259,7 +292,7 @@ def decide(
     state: Any,
     hive_equity: Optional[float] = None,
     hive_decision: Optional[Dict] = None,
-    iterations: int = 1000,
+    iterations: int = MC_ITERS,
 ) -> Optional[Decision]:
     """
     Professional poker decision with HIVE coordination.
@@ -315,12 +348,20 @@ def decide(
                 size=size,
             )
 
-    if len(board) >= 3:
-        equity = _treys_equity(list(hero_cards), list(board), num_simulations=iterations)
-        hand_strength = _detect_hand_strength(list(hero_cards), list(board))
-    else:
-        equity = _get_preflop_rank(list(hero_cards)) / 100.0
+    # Быстрый preflop lookup
+    if len(board) == 0:
+        equity = _get_preflop_equity_fast(list(hero_cards))
         hand_strength = {}
+    else:
+        # Postflop — MC с кэшем
+        board_key = tuple(board)
+        cache_key = (tuple(hero_cards), board_key)
+        if cache_key not in _equity_cache:
+            _equity_cache[cache_key] = _treys_equity(
+                list(hero_cards), list(board), num_simulations=80
+            )
+        equity = _equity_cache[cache_key]
+        hand_strength = _detect_hand_strength(list(hero_cards), list(board)) if len(board) >= 3 else {}
 
     if call_amount > 0:
         pot_odds = call_amount / (pot + call_amount)

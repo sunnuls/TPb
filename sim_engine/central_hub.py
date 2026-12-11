@@ -63,6 +63,40 @@ class AgentConnection:
     state_data: Dict[str, Any] = field(default_factory=dict)
 
 
+# Preflop equity кэш (рассчитан один раз)
+PREFLOP_EQUITY_CACHE = {
+    "AA": 0.85, "KK": 0.82, "QQ": 0.80, "JJ": 0.77, "TT": 0.75,
+    "AKs": 0.67, "AQs": 0.66, "AJs": 0.65, "ATs": 0.64,
+    "AKo": 0.65, "AQo": 0.64, "AJo": 0.63,
+    "99": 0.72, "88": 0.69, "77": 0.66, "66": 0.63,
+    "KQs": 0.63, "KJs": 0.62, "KTs": 0.61,
+    "QJs": 0.60, "QTs": 0.59, "JTs": 0.58,
+    "T9s": 0.57, "98s": 0.56, "87s": 0.55, "76s": 0.54,
+}
+
+
+def _get_preflop_key(hole_cards: List[str]) -> str:
+    """Быстрый ключ для preflop hands."""
+    if len(hole_cards) < 2:
+        return ""
+
+    rank_order = {str(i): i for i in range(2, 10)}
+    rank_order.update({"T": 10, "J": 11, "Q": 12, "K": 13, "A": 14})
+
+    r1, r2 = rank_order.get(hole_cards[0][0], 2), rank_order.get(hole_cards[1][0], 2)
+    s1, s2 = hole_cards[0][1], hole_cards[1][1]
+
+    high, low = max(r1, r2), min(r1, r2)
+    suited = "s" if s1 == s2 else "o"
+
+    rank_char = {14: "A", 13: "K", 12: "Q", 11: "J", 10: "T"}
+
+    if r1 == r2:
+        return f"{rank_char.get(high, str(high))}{rank_char.get(high, str(high))}"
+    else:
+        return f"{rank_char.get(high, str(high))}{rank_char.get(low, str(low))}{suited}"
+
+
 class CentralHub:
     def __init__(
         self,
@@ -347,31 +381,31 @@ class CentralHub:
 
         exchange_complete = shared_count >= total_agents and total_agents >= 2
 
-        # calculate collective equity
-        equity = self._calculate_collective_equity(collective_cards, board)
-
         result = {
             "status": "ok",
             "agent_id": agent_id,
             "hand_id": hand_id,
             "collective_known_cards": collective_cards,
-            "collective_equity": equity,
+            "collective_equity": 0.5,
             "agents_shared": shared_count,
             "agents_total": total_agents,
             "exchange_complete": exchange_complete,
         }
 
-        # send immediate result back to sender
+        # Отправляем быстрый ответ сразу
         await websocket.send(json.dumps({"type": "CARD_SHARE_RESULT", "data": result}))
 
         print(
             f"[HIVE] {agent_id} shared {hole_cards} | "
-            f"session {session_key}: {shared_count}/{total_agents} | equity={equity:.1%}",
+            f"session {session_key}: {shared_count}/{total_agents}",
             flush=True,
         )
 
-        # if all agents shared — compute and broadcast collective decision
+        # Если все боты поделились — считаем решения в фоне (не блокируем)
         if exchange_complete:
+            # Быстрый расчёт (preflop lookup или 80 MC)
+            equity = self._calculate_collective_equity(collective_cards, board)
+            result["collective_equity"] = equity
             decisions = self._compute_collective_decisions(
                 collective_cards=collective_cards,
                 board=board,
@@ -379,10 +413,12 @@ class CentralHub:
                 agents=agents_in_env,
                 equity=equity,
             )
-            await self.broadcast_decision(environment_id, decisions)
 
-            # clear session for next hand after a short delay
-            asyncio.get_event_loop().call_later(5.0, self._sessions.pop, session_key, None)
+            # Broadcast решений (async, не ждём)
+            asyncio.create_task(self.broadcast_decision(environment_id, decisions))
+
+            # Очистка сессии через 3 сек
+            asyncio.get_event_loop().call_later(3.0, self._sessions.pop, session_key, None)
 
     def _compute_collective_decisions(
         self,
@@ -440,17 +476,25 @@ class CentralHub:
 
     # ---- equity calculation (treys Monte Carlo) ----
     def _calculate_collective_equity(self, known_cards: List[str], board: List[str]) -> float:
+        """Быстрый расчёт equity с кэшем."""
         if not known_cards:
             return 0.50
+
+        # Preflop — мгновенный lookup
+        if len(board) == 0 and len(known_cards) == 2:
+            key = _get_preflop_key(known_cards)
+            return PREFLOP_EQUITY_CACHE.get(key, 0.50)
+
+        # Postflop — MC с уменьшенным числом симуляций
         try:
-            return self._treys_equity(known_cards, board)
+            return self._treys_equity(known_cards, board, num_simulations=80)
         except Exception:
-            base = 0.5
-            return min(0.95, base + len(known_cards) * 0.03 + len(board) * 0.02)
+            return 0.50
 
     @staticmethod
-    def _treys_equity(hole_cards: List[str], board: List[str], num_simulations: int = 1000) -> float:
-        from treys import Card, Evaluator, Deck  # type: ignore
+    def _treys_equity(hole_cards: List[str], board: List[str], num_simulations: int = 80) -> float:
+        """Monte Carlo equity — оптимизировано для скорости."""
+        from treys import Card, Evaluator, Deck
 
         evaluator = Evaluator()
 
@@ -463,6 +507,7 @@ class CentralHub:
                 team_hands.append([to_treys(hole_cards[i]), to_treys(hole_cards[i + 1])])
             except Exception:
                 continue
+
         if not team_hands:
             return 0.50
 
@@ -492,12 +537,14 @@ class CentralHub:
                 if len(deck_remaining) < 2:
                     continue
                 opp_hand = random.sample(deck_remaining, 2)
+
                 best_team_score = min(
                     evaluator.evaluate(run_board, hand)
                     for hand in team_hands
                     if all(c not in run_board for c in hand)
                 )
                 opp_score = evaluator.evaluate(run_board, opp_hand)
+
                 if best_team_score < opp_score:
                     wins += 1
                 valid_sims += 1
