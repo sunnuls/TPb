@@ -566,7 +566,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.agent_id:
         hive = HiveClient(args.hub, args.agent_id, args.team_id, args.table_id)
         try:
-            ok = _ensure_loop().run_until_complete(hive.connect())
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+            ok = loop.run_until_complete(hive.connect())
             if not ok:
                 print("[HIVE] connection failed — running in SOLO mode", flush=True)
                 hive = None
