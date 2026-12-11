@@ -100,6 +100,15 @@ class Account:
     balance: float = 0.0  # Available chip balance (for buy-in filtering)
     game_preferences: Optional['GamePreferences'] = None
     
+    @property
+    def serial(self) -> Optional[str]:
+        """Device serial, backed by the existing persisted window binding."""
+        return self.window_info.emulator_serial
+
+    @serial.setter
+    def serial(self, value: Optional[str]) -> None:
+        self.window_info.emulator_serial = value
+
     def to_dict(self) -> dict:
         """
         Convert to dictionary.

@@ -86,8 +86,8 @@ class StateBridge:
         """
         self.dry_run = dry_run
         self.config = config or {}
-        self._hwnd = hwnd
-        self._roi_zones = roi_zones or []
+        self._hwnd = hwnd if hwnd else self._find_active_window()
+        self._roi_zones = roi_zones or self._default_roi_zones()
         
         # Initialize all components
         # ScreenCapture doesn't take dry_run - uses SafetyFramework instead

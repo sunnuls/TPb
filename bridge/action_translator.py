@@ -122,7 +122,7 @@ class ActionTranslator:
         Args:
             safety: Safety framework instance
         """
-        self.safety = safety or SafetyFramework.get_instance()
+        self.state_bridge = state_bridge
         
         # Translation statistics
         self.translations_count = 0

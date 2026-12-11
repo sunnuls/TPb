@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Deque, Dict, Optional
 
+from app.simulation_runner import SimulationRunner
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "runs" / "live_play"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -68,10 +70,13 @@ class _Bot:
 
 
 class BotRunner:
-    def __init__(self) -> None:
+    def __init__(self, local_only: bool = False) -> None:
+        self.local_only = local_only
+        self.simulation = SimulationRunner()
         self._bots: Dict[str, _Bot] = {}
         self._lock = threading.Lock()
-        threading.Thread(target=self._watch, daemon=True).start()
+        if not local_only:
+            threading.Thread(target=self._watch, daemon=True).start()
 
     def _bot(self, serial: str) -> _Bot:
         with self._lock:
@@ -81,6 +86,8 @@ class BotRunner:
 
     # --- control ---------------------------------------------------------
     def start(self, serial: str, tap: bool, reset_stop: bool = False) -> dict:
+        if self.local_only:
+            return {"ok": False, "error": "Phone control is disabled in local simulation mode"}
         bot = self._bot(serial)
         stopped = bot.dir / "STOPPED"
         if stopped.exists():
@@ -112,6 +119,7 @@ class BotRunner:
         return {"ok": True, "paused": True}
 
     def stop_all(self) -> None:
+        self.simulation.stop()
         for serial in list(self._bots):
             self.stop(serial)
 

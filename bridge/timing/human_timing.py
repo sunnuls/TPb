@@ -35,6 +35,27 @@ from typing import Callable, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
+class DecisionComplexity(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+def get_human_delay(
+    complexity: DecisionComplexity,
+    pot_size_bb: float = 0.0,
+    is_river: bool = False,
+) -> float:
+    """Return a bounded delay in seconds; unknown pot sizes may use zero."""
+    base = {DecisionComplexity.LOW: 1.0, DecisionComplexity.MEDIUM: 2.5,
+            DecisionComplexity.HIGH: 4.0}[complexity]
+    pot = float(pot_size_bb)
+    if not math.isfinite(pot):
+        pot = 0.0
+    mean = base + min(max(pot, 0.0) / 100.0, 2.0) + (1.0 if is_river else 0.0)
+    return max(0.3, min(12.0, random.gauss(mean, 0.6)))
+
+
 class TimingProfile(str, Enum):
     """Timing personality presets that match bot profiles."""
     SHARK   = "shark"    # Mostly fast, occasional deep think

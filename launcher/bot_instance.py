@@ -21,6 +21,7 @@ from uuid import uuid4
 from launcher.models.account import Account
 from launcher.models.roi_config import ROIConfig
 from launcher.bot_settings import BotSettings
+from bridge.timing.human_timing import get_human_delay, DecisionComplexity
 
 # Mouse guard — pauses bot when human takes mouse control
 try:
@@ -63,7 +64,7 @@ except (ImportError, Exception):
 
 # Graceful import of ADB emulator backend (mobile emulator support)
 try:
-    from bridge.emulator.adb_backend import ADBBackend
+    from bridge.emulator.real_device_backend import RealDeviceBackend
     HAS_ADB_BACKEND = True
 except (ImportError, Exception):
     HAS_ADB_BACKEND = False
@@ -175,7 +176,7 @@ class BotInstance:
     # Mobile emulator backend (ADB) — used instead of Win32/HWND capture
     # and RealActionExecutor/pyautogui when `account.window_info.emulator_serial`
     # is set. See bridge/emulator/ for the backend implementation.
-    _emulator_backend: Optional[Any] = field(default=None, repr=False)
+    _backend: Optional[Any] = field(default=None, repr=False)
 
     # Internal state
     _running: bool = False
@@ -423,15 +424,29 @@ class BotInstance:
         """
         if not HAS_ADB_BACKEND:
             return None
-        serial = getattr(
-            getattr(self.account, "window_info", None), "emulator_serial", None
-        ) if self.account else None
+        serial = self.account.serial if self.account else None
         if not serial:
+            self._stop_device_backend()
             return None
-        if self._emulator_backend is None or self._emulator_backend.serial != serial:
-            self._emulator_backend = ADBBackend(serial=serial)
-            logger.info("Bot %s: using ADB emulator backend (%s)", self.bot_id[:8], serial)
-        return self._emulator_backend
+        if self._backend is None or self._backend.serial != serial:
+            self._stop_device_backend()
+            self._backend = RealDeviceBackend(serial=self.account.serial)
+            try:
+                self._backend.start()
+            except Exception:
+                self._stop_device_backend()
+                raise
+            logger.info("Bot %s: using real-device backend (%s)", self.bot_id[:8], serial)
+        return self._backend
+
+    def _stop_device_backend(self) -> None:
+        if self._backend is not None:
+            try:
+                self._backend.stop()
+            except Exception:
+                logger.exception("Bot %s: device backend cleanup failed", self.bot_id[:8])
+            finally:
+                self._backend = None
 
     def _auto_find_window_for_roi(
         self,
@@ -578,6 +593,7 @@ class BotInstance:
             except Exception:
                 pass
             loop.close()
+            self._stop_device_backend()
             self._bot_loop = None
             logger.info("Bot %s thread finished", self.bot_id[:8])
 
@@ -606,6 +622,7 @@ class BotInstance:
         if self._bot_thread and self._bot_thread.is_alive():
             self._bot_thread.join(timeout=5)
 
+        self._stop_device_backend()
         self.status = BotStatus.STOPPED
         if self.start_time:
             self.stats.uptime_seconds = time.time() - self.start_time
@@ -1837,7 +1854,10 @@ class BotInstance:
             xy          = self._get_action_coords(action_type)
 
             # Apply human-like timing delay before action (anti-detection)
-            if HAS_HUMAN_TIMING:
+            if emulator_backend is not None:
+                if not await self._wait_device_action(state):
+                    return
+            elif HAS_HUMAN_TIMING:
                 if self._human_timer is None:
                     profile = self.profile_name or "default"
                     self._human_timer = make_timing(profile)
@@ -1914,7 +1934,8 @@ class BotInstance:
             getattr(state, "pot", 0.0), getattr(state, "call_amount", 0.0),
             choice.decision.action.value, choice.decision.reasoning[:80],
         )
-        await asyncio.sleep(random.uniform(1.2, 3.0))
+        if not await self._wait_device_action(state):
+            return
         clicked = backend.click(choice.xy[0], choice.xy[1])
         logger.info(
             "Bot %s: tapped %s at %s → %s",
@@ -1923,6 +1944,24 @@ class BotInstance:
         self.stats.actions_executed += 1
         self.stats.decisions_made += 1
         await asyncio.sleep(2.0)
+
+    async def _wait_device_action(self, state: Any) -> bool:
+        """Delay mobile actions without blocking cancellation of the game loop."""
+        current_pot_bb = getattr(state, "pot_size_bb", None)
+        if current_pot_bb is None:
+            current_pot_bb = getattr(state, "pot_bb", None)
+        if current_pot_bb is None:
+            big_blind = getattr(state, "big_blind", 0.0) or 0.0
+            # Unknown blind: do not treat raw chips as big blinds.
+            current_pot_bb = (getattr(state, "pot", 0.0) or 0.0) / big_blind if big_blind > 0 else 0.0
+        street = getattr(state, "street", "")
+        is_river = str(getattr(street, "value", street)).lower() == "river"
+        is_river = is_river or len(getattr(state, "board_cards", []) or []) == 5
+        delay = get_human_delay(
+            DecisionComplexity.MEDIUM, pot_size_bb=current_pot_bb, is_river=is_river,
+        )
+        await asyncio.sleep(delay)
+        return self._running and self._live_mode
 
     def _make_decision(self, state: Any, room: str, known_opp_cards: list) -> Optional[Any]:
         """Make a decision using PokerAI (PS) or CollectiveDecisionEngine (other)."""

@@ -9,6 +9,7 @@ state, stack and session result, current hand, last decision, log and 5-hand rep
 from __future__ import annotations
 
 import base64
+import argparse
 import re
 import subprocess
 import sys
@@ -89,11 +90,26 @@ def _to_jpeg(png: bytes) -> bytes:
 class Api:
     """Methods callable from the UI as window.pywebview.api.<name>()."""
 
-    def __init__(self):
-        self.runner = BotRunner()
-        self.phones = Phones(self.runner)
+    def __init__(self, local_only: bool = False):
+        self.local_only = local_only
+        self.runner = BotRunner(local_only=local_only)
+        self.phones = None if local_only else Phones(self.runner)
+
+    def simulation_status(self) -> dict:
+        return {"local_only": self.local_only, **self.runner.simulation.status()}
+
+    def simulation_start(self, seed: int = 42, hands: int = 10) -> dict:
+        try:
+            return self.runner.simulation.start(seed=seed, hands=hands)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def simulation_stop(self) -> dict:
+        return self.runner.simulation.stop()
 
     def overview(self) -> list:
+        if self.local_only:
+            return []
         rows = []
         for s in self.phones.serials:
             row = self.runner.status(s)
@@ -103,6 +119,8 @@ class Api:
 
     def frame(self, serial: str, known: float = 0.0) -> Optional[dict]:
         """Newest screen as a data URL, or None when unchanged since `known`."""
+        if self.local_only:
+            return None
         st = self.runner.status(serial)
         if st["state"] not in ("stopped", "stopped_limit"):
             path = self.runner.frame_path(serial)
@@ -139,6 +157,8 @@ class Api:
         return self.runner.toggle_pause(serial)
 
     def start_all(self) -> dict:
+        if self.local_only:
+            return {"simulation": self.simulation_start()}
         # The NoviSea board is Android 6 and cannot run the table app.
         serials = [s for s in self.phones.serials if s != "0123456789ABCDEF"]
         return {s: self.runner.start(s, tap=True) for s in serials}
@@ -149,6 +169,8 @@ class Api:
 
     def tap(self, serial: str, fx: float, fy: float) -> dict:
         """Tap the phone at a fraction of its screen (clicked on the preview)."""
+        if self.local_only:
+            return {"ok": False, "error": "No phone input in local simulation mode"}
         info = self.phones.info.get(serial) or {}
         if not info.get("w"):
             return {"ok": False}
@@ -172,8 +194,12 @@ def _watch_ready(api: Api) -> None:
 
 
 def main() -> None:
-    api = Api()
-    threading.Thread(target=_watch_ready, args=(api,), daemon=True).start()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--simulation", action="store_true", help="Local training only; no ADB or phone processes")
+    args = parser.parse_args()
+    api = Api(local_only=args.simulation)
+    if not args.simulation:
+        threading.Thread(target=_watch_ready, args=(api,), daemon=True).start()
     window = webview.create_window(
         "Poker Bots", str(UI), js_api=api, width=1400, height=860, min_size=(900, 600),
         background_color="#0a0d14", confirm_close=True, maximized=True,

@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 try:
     from bridge.emulator.adb_backend import ADBBackend, ADBDeviceInfo, list_adb_devices
+    from bridge.emulator.real_device_backend import RealDeviceBackend
     ADB_BACKEND_AVAILABLE = True
 except Exception:
     ADB_BACKEND_AVAILABLE = False
@@ -198,7 +199,7 @@ class EmulatorManager:
             last_check=time.time(),
         )
         self.instances[bot_id] = inst
-        self._backends.pop(bot_id, None)  # invalidate cached backend
+        self._release_backend(bot_id)
         self._save()
         logger.info("EmulatorManager: bound bot '%s' -> serial '%s'", bot_id, serial)
         return inst
@@ -230,7 +231,7 @@ class EmulatorManager:
         if bot_id not in self.instances:
             return False
         del self.instances[bot_id]
-        self._backends.pop(bot_id, None)
+        self._release_backend(bot_id)
         self._save()
         logger.info("EmulatorManager: unbound bot '%s'", bot_id)
         return True
@@ -267,7 +268,7 @@ class EmulatorManager:
     # ── Backend factory ──────────────────────────────────────────────────
 
     def get_backend(self, bot_id: str):
-        """Return a cached `ADBBackend` for a bound bot, or None."""
+        """Return a cached backend; confirmed physical devices use scrcpy/minitouch."""
         if not ADB_BACKEND_AVAILABLE:
             logger.warning("get_backend: ADBBackend not available (import failed)")
             return None
@@ -275,8 +276,31 @@ class EmulatorManager:
         if inst is None or not inst.serial:
             return None
         if bot_id not in self._backends:
-            self._backends[bot_id] = ADBBackend(serial=inst.serial, adb_path=self.adb_path)
+            probe = ADBBackend(serial=inst.serial, adb_path=self.adb_path)
+            # Network serials may belong to either phones or emulators.
+            # Unknown/offline devices retain the original ADB transport.
+            physical = inst.vendor in ("real", "physical", "real_device")
+            if not physical and inst.vendor == "generic" and not inst.serial.startswith("emulator-"):
+                qemu = probe._adb_shell(["getprop", "ro.kernel.qemu"])
+                boot_qemu = probe._adb_shell(["getprop", "ro.boot.qemu"])
+                physical = qemu in ("", "0") and boot_qemu in ("", "0")
+            self._backends[bot_id] = (
+                RealDeviceBackend(serial=inst.serial, adb_path=self.adb_path) if physical else probe
+            )
         return self._backends[bot_id]
+
+    def _release_backend(self, bot_id: str) -> None:
+        backend = self._backends.pop(bot_id, None)
+        if backend is not None and hasattr(backend, "stop"):
+            try:
+                backend.stop()
+            except Exception:
+                logger.exception("Could not close device backend for %s", bot_id)
+
+    def stop(self) -> None:
+        """Release cached physical-device transports when the manager shuts down."""
+        for bot_id in list(self._backends):
+            self._release_backend(bot_id)
 
     # ── Vendor console launch/stop (best-effort) ────────────────────────
 
