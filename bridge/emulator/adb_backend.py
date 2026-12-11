@@ -141,6 +141,7 @@ class ADBBackend(CaptureBackend):
         self.safety = safety or get_safety()
         self._last_resolution: Optional[BackendResolution] = None
         self._consecutive_failures = 0
+        self._capture_mode = "png"  # stick to the method that last worked
 
         logger.info("ADBBackend created for serial=%s", serial)
 
@@ -183,9 +184,14 @@ class ADBBackend(CaptureBackend):
             logger.warning("ADBBackend(%s): cv2 not available — cannot decode screenshot", self.serial)
             return None
 
-        img = self._capture_png()
+        first, second = (self._capture_raw, self._capture_png) if self._capture_mode == "raw" else (
+            self._capture_png, self._capture_raw,
+        )
+        img = first()
         if img is None:
-            img = self._capture_raw()
+            img = second()
+            if img is not None:
+                self._capture_mode = "raw" if second is self._capture_raw else "png"
 
         if img is None:
             self._consecutive_failures += 1
@@ -198,7 +204,7 @@ class ADBBackend(CaptureBackend):
         try:
             result = subprocess.run(
                 [self.adb_path, "-s", self.serial, "exec-out", "screencap", "-p"],
-                capture_output=True, timeout=self.timeout, **_hidden(),
+                capture_output=True, timeout=min(self.timeout, 3.0), **_hidden(),
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             logger.warning("ADBBackend(%s): png capture failed: %s", self.serial, exc)
@@ -223,7 +229,7 @@ class ADBBackend(CaptureBackend):
         try:
             result = subprocess.run(
                 [self.adb_path, "-s", self.serial, "exec-out", "screencap"],
-                capture_output=True, timeout=self.timeout, **_hidden(),
+                capture_output=True, timeout=min(self.timeout, 3.0), **_hidden(),
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
             logger.warning("ADBBackend(%s): raw capture failed: %s", self.serial, exc)

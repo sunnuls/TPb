@@ -154,7 +154,7 @@ class YOLODetector:
         if self._stub or self._model is None or image is None:
             return []
         try:
-            results = self._model.predict(image, conf=0.15, verbose=False)
+            results = self._model.predict(image, conf=0.2, imgsz=640, max_det=40, verbose=False)
             if not results:
                 return []
             r0 = results[0]
@@ -360,6 +360,10 @@ class VisionEngine:
         board_crops.sort(key=lambda t: t[1][0])
         state.board_slots = len(board_crops)
         hero_crops = _clip_overlapped_hero(hero_crops)
+
+        # Not our turn — skip card OCR so the preview loop stays under a second.
+        if "fold" not in state.buttons:
+            return state
 
         for _, xyxy in hero_crops:
             crop = _safe_crop(image, xyxy)

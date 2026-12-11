@@ -78,13 +78,22 @@ current_hand: dict = {}
 last_decision = ""
 
 
+_HIVE_LOOP: asyncio.AbstractEventLoop | None = None
+_hive_log_at = 0.0
+_hive_retry_at = 0.0
+
+
 def _ensure_loop() -> asyncio.AbstractEventLoop:
+    """One loop for the whole process — Queue/Lock/recv must stay on it."""
+    global _HIVE_LOOP
+    if _HIVE_LOOP is not None and not _HIVE_LOOP.is_closed():
+        return _HIVE_LOOP
     try:
-        return asyncio.get_running_loop()
+        _HIVE_LOOP = asyncio.get_running_loop()
     except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        return loop
+        _HIVE_LOOP = asyncio.new_event_loop()
+        asyncio.set_event_loop(_HIVE_LOOP)
+    return _HIVE_LOOP
 
 
 # ---------------------------------------------------------------------------
@@ -101,13 +110,23 @@ class HiveClient:
         self.ws = None
         self.connected = False
         self.last_decision: dict | None = None
-        self._recv_queue: asyncio.Queue = asyncio.Queue()
+        self._recv_queue: asyncio.Queue | None = None
         self._recv_task: asyncio.Task | None = None
-        self._send_lock = asyncio.Lock()
+        self._send_lock: asyncio.Lock | None = None
 
     async def connect(self) -> bool:
         try:
             import websockets
+            if self._recv_task:
+                self._recv_task.cancel()
+                self._recv_task = None
+            if self.ws:
+                try:
+                    await self.ws.close()
+                except Exception:
+                    pass
+            self._recv_queue = asyncio.Queue()
+            self._send_lock = asyncio.Lock()
             self.ws = await websockets.connect(self.hub_url, ping_interval=20, ping_timeout=30)
             reg = {
                 "agent_id": self.agent_id,
@@ -125,6 +144,7 @@ class HiveClient:
                 return True
         except Exception as e:
             print(f"[HIVE] connect failed: {e}", flush=True)
+            self.connected = False
         return False
 
     async def _recv_loop(self) -> None:
@@ -133,7 +153,8 @@ class HiveClient:
             async for raw in self.ws:
                 try:
                     msg = json.loads(raw)
-                    await self._recv_queue.put(msg)
+                    if self._recv_queue is not None:
+                        await self._recv_queue.put(msg)
                 except json.JSONDecodeError:
                     pass
         except Exception:
@@ -169,7 +190,7 @@ class HiveClient:
     async def share_cards(self, hole_cards: list[str], board: list[str],
                           pot: float, stack: float, hand_id: str) -> dict | None:
         """Send hole cards to hub and return the response."""
-        if not self.connected or self.ws is None:
+        if not self.connected or self.ws is None or self._recv_queue is None or self._send_lock is None:
             return None
 
         async with self._send_lock:
@@ -320,8 +341,8 @@ def _publish(args, save_dir, image, state, choice, paused):
             f"| {choice.decision.reasoning[:70]}"
         )
     h, w = image.shape[:2]
-    small = cv2.resize(image, (360, int(h * 360 / w)))
-    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    small = cv2.resize(image, (280, int(h * 280 / w)))
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 50])
     if ok:
         tmp = save_dir / "latest.tmp.jpg"
         tmp.write_bytes(buf.tobytes())
@@ -359,10 +380,28 @@ def _bet(phone, shape, choice):
     print(f"   bet {choice.size}: open {choice.xy} preset {preset} confirm -> {ok}", flush=True)
 
 
-def _read_frame(phone, engine):
+def _preview(save_dir, image):
+    """Write latest.jpg immediately so the UI does not wait for a decision."""
+    if not save_dir or image is None:
+        return
+    h, w = image.shape[:2]
+    small = cv2.resize(image, (280, int(h * 280 / w)))
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 50])
+    if not ok:
+        return
+    tmp = save_dir / "latest.tmp.jpg"
+    tmp.write_bytes(buf.tobytes())
+    tmp.replace(save_dir / "latest.jpg")
+
+
+def _read_frame(phone, engine, save_dir=None):
     image = phone.capture()
     if image is None:
         return None, None
+    try:
+        _preview(save_dir, image)
+    except OSError:
+        pass
     state = engine.get_game_state(image)
     if "fold" in state.buttons and _is_preaction(image, state.buttons["fold"]):
         state.buttons = {}
@@ -377,9 +416,28 @@ def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "Decisi
     """HIVE coordination ONLY — no solo fallback."""
     from sim_engine.vision_decision import decide as hive_decide
 
-    if hive is None or not hive.connected:
-        print("[HIVE] not connected — waiting for hub", flush=True)
-        return None  # не играть пока хаб не подключен
+    global _hive_log_at, _hive_retry_at
+    if hive is None:
+        return None
+    if not hive.connected:
+        now = time.time()
+        if now - _hive_retry_at > 3.0:
+            _hive_retry_at = now
+            try:
+                _ensure_loop().run_until_complete(hive.connect())
+            except Exception as exc:
+                if now - _hive_log_at > 10:
+                    _hive_log_at = now
+                    print(f"[HIVE] reconnect failed: {exc}", flush=True)
+        if not hive.connected:
+            if now - _hive_log_at > 10:
+                _hive_log_at = now
+                print("[HIVE] not connected — waiting for hub", flush=True)
+            return None
+
+    buttons = getattr(state, "buttons", {}) or {}
+    if "fold" not in buttons:
+        return None
 
     hero_cards = getattr(state, "hero_cards", [])
     if not hero_cards:
@@ -438,10 +496,10 @@ def _make_hive_decision(state, hive: HiveClient | None, hand_id: str) -> "Decisi
 def _step(args, phone, engine, save_dir, last_key, turn, hive: HiveClient | None, hand_id_holder: list):
     global last_action_at, last_join_check, unread_retries, session_start_stack, last_decision
 
-    image, state = _read_frame(phone, engine)
+    image, state = _read_frame(phone, engine, save_dir)
     if image is None:
         print("no screenshot — is the phone connected?", flush=True)
-        time.sleep(3)
+        time.sleep(1)
         return last_key, turn
 
     paused = bool(save_dir and (save_dir / "PAUSE").exists())
@@ -455,6 +513,15 @@ def _step(args, phone, engine, save_dir, last_key, turn, hive: HiveClient | None
     hero = tuple(state.hero_cards)
     if hero and (not hand_id_holder[0] or (last_key and hero != last_key[0])):
         hand_id_holder[0] = f"hand_{int(time.time())}"
+
+    key = (tuple(state.hero_cards), tuple(state.board_cards), state.call_amount)
+    if key == last_key and "fold" in (state.buttons or {}):
+        try:
+            _publish(args, save_dir, image, state, None, paused)
+        except OSError:
+            pass
+        time.sleep(0.05)
+        return last_key, turn
 
     choice = _make_hive_decision(state, hive, hand_id_holder[0])
 
@@ -561,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = SafetyMode.UNSAFE if args.tap else SafetyMode.DRY_RUN
     safety = SafetyFramework(SafetyConfig(mode=mode, enable_kill_switch=False))
-    phone = ADBBackend(serial=args.serial, safety=safety)
+    phone = ADBBackend(serial=args.serial, safety=safety, timeout=3.0)
     engine = VisionEngine.from_config(
         yaml.safe_load(open("config/bots.yaml", encoding="utf-8"))
     )
@@ -581,20 +648,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.agent_id:
         hive = HiveClient(args.hub, args.agent_id, args.team_id, args.table_id)
         try:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-            ok = loop.run_until_complete(hive.connect())
+            ok = _ensure_loop().run_until_complete(hive.connect())
             if not ok:
-                print("[HIVE] connection failed — running in SOLO mode", flush=True)
-                hive = None
+                print("[HIVE] connection failed — will retry", flush=True)
         except Exception as e:
-            print(f"[HIVE] connection error: {e} — running in SOLO mode", flush=True)
-            hive = None
+            print(f"[HIVE] connection error: {e} — will retry", flush=True)
     else:
-        print("[SOLO] no --agent-id provided, running without CentralHub", flush=True)
+        print("[HIVE] no --agent-id, waiting (no solo play)", flush=True)
 
     hand_id_holder: list[str] = [""]
     last_key = None
