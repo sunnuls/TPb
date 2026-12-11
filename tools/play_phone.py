@@ -28,12 +28,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bridge.emulator.adb_backend import ADBBackend  # noqa: E402
 from bridge.safety import SafetyConfig, SafetyFramework, SafetyMode  # noqa: E402
 from bridge.vision.yolo_engine import VisionEngine, find_words  # noqa: E402
-from sim_engine.vision_decision import decide as solo_decide  # noqa: E402
-from sim_engine.collective_decision import (  # noqa: E402
-    CollectiveDecisionEngine,
-    CollectiveState,
-    ActionType,
-)
 
 
 # ---------------------------------------------------------------------------
